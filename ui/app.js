@@ -616,6 +616,7 @@ async function showSettings() {
   $("#hotkey").value = v.settings.hotkey;
   $("#hotkey-state").textContent = v.activeHotkey ? `사용 중: ${v.activeHotkey}` : "등록되지 않음";
   $("#hide-on-blur").checked = v.settings.hideOnBlur;
+  $("#autostart").checked = v.autostart;
   $("#scan-roots").value = v.settings.scanRoots.join("\n");
   $("#gh-api").value = v.settings.githubApi;
   state.settings = v.settings;
@@ -741,6 +742,7 @@ $("#settings-save").addEventListener("click", async () => {
   };
   try {
     await invoke("save_settings", { settings });
+    await invoke("set_autostart", { enabled: $("#autostart").checked });
     $("#settings-msg").textContent = "저장했습니다";
     showSettings();
   } catch (e) {

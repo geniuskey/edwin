@@ -68,7 +68,7 @@ pnpm dev        # 개발 실행
 pnpm build      # 설치 파일(NSIS, MSI) 만들기: target/release/bundle/
 ```
 
-프런트엔드는 번들러 없는 HTML/CSS/JS(`ui/`)라 Node.js는 Tauri CLI에만 필요합니다. `cargo run -p edwin`으로도 실행됩니다. 개발 중 `EDWIN_SHOW=1`을 주면 시작하자마자 입력창이 열립니다.
+프런트엔드는 번들러 없는 HTML/CSS/JS(`ui/`)라 Node.js는 Tauri CLI에만 필요합니다. `cargo run -p edwin`으로도 실행됩니다. 직접 실행하면 입력창이 바로 열리고, Windows 시작 시(`--autostart`)에는 트레이에만 머뭅니다.
 
 ## 구조
 

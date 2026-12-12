@@ -12,12 +12,15 @@ use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 const TRAY_ID: &str = "edwin-tray";
+/// Passed by the login item so a sign-in start stays quietly in the tray.
+const AUTOSTART_ARG: &str = "--autostart";
 
 struct AppState {
     jobs: JobManager,
@@ -226,6 +229,7 @@ struct SettingsView {
     browser_path: Option<String>,
     browser_profile: String,
     version: String,
+    autostart: bool,
 }
 
 #[tauri::command]
@@ -241,7 +245,15 @@ fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsVi
             .map(|p| p.display().to_string()),
         browser_profile: ctx.browser.profile.display().to_string(),
         version: app.package_info().version.to_string(),
+        autostart: app.autolaunch().is_enabled().unwrap_or(false),
     }
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let al = app.autolaunch();
+    if enabled { al.enable() } else { al.disable() }
+        .map_err(|e| format!("자동 시작을 바꿀 수 없습니다: {e}"))
 }
 
 #[tauri::command]
@@ -494,6 +506,10 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_launcher(app)
         }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec![AUTOSTART_ARG]),
+        ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -506,7 +522,12 @@ pub fn run() {
             let config_dir = app.path().app_config_dir()?;
             let log_dir = app.path().app_log_dir()?.join("jobs");
             let settings_path = config_dir.join("settings.json");
+            let first_run = !settings_path.exists();
             let settings = Settings::load(&settings_path);
+            if first_run {
+                // Marks the first run as done.
+                let _ = settings.save(&settings_path);
+            }
             let hotkey = settings.hotkey.clone();
             // Sign-ins made in Edwin's browser persist here.
             let browser_profile = app.path().app_local_data_dir()?.join("browser-profile");
@@ -533,8 +554,12 @@ pub fn run() {
             });
 
             build_tray(&handle)?;
-            // Development: open the launcher right away (EDWIN_SHOW=1).
-            if std::env::var_os("EDWIN_SHOW").is_some() {
+            if first_run && !cfg!(debug_assertions) {
+                // Start with Windows by default; the user can turn it off in settings.
+                let _ = handle.autolaunch().enable();
+            }
+            // Opened by hand: show something. Started at sign-in: stay in the tray.
+            if !std::env::args().any(|a| a == AUTOSTART_ARG) {
                 show_launcher(&handle);
             }
             if let Err(e) = register_hotkey(&handle, &hotkey) {
@@ -586,6 +611,7 @@ pub fn run() {
             warm_browser,
             hide_window,
             set_pinned,
+            set_autostart,
             pick_folder,
             open_url,
             open_path,
