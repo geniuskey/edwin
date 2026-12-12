@@ -4,12 +4,12 @@
 
 pub mod cdp;
 pub mod keys;
+pub mod tools;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use cdp::Cdp;
 use regex::Regex;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -137,17 +137,46 @@ impl Output {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, PartialEq)]
 enum Target {
-    Coordinate {
-        x: f64,
-        y: f64,
-    },
-    Ref {
-        #[serde(rename = "ref")]
-        r: String,
-    },
+    Coordinate { x: f64, y: f64 },
+    Ref { r: String },
+}
+
+/// Accepts {"type":"ref","ref":"ref_3"}, {"ref":"ref_3"}, "ref_3",
+/// {"type":"coordinate","x":1,"y":2}, {"x":1,"y":2} and [1, 2]: models
+/// driving these tools through function calling vary in what they send.
+fn parse_target(v: &Value) -> Option<Target> {
+    let num = |v: &Value| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    };
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(Target::Ref {
+            r: s.trim().trim_matches(['[', ']']).to_string(),
+        }),
+        Value::Array(a) if a.len() == 2 => Some(Target::Coordinate {
+            x: num(&a[0])?,
+            y: num(&a[1])?,
+        }),
+        Value::Object(o) => {
+            if let Some(r) = o
+                .get("ref")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+                && o.get("type").and_then(Value::as_str) != Some("coordinate")
+            {
+                return Some(Target::Ref {
+                    r: r.trim_matches(['[', ']']).to_string(),
+                });
+            }
+            Some(Target::Coordinate {
+                x: num(o.get("x")?)?,
+                y: num(o.get("y")?)?,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn stale(r: &str) -> String {
@@ -645,7 +674,7 @@ impl Browser {
         };
         match name {
             "left_click" | "double_click" | "triple_click" => {
-                let desc = match serde_json::from_value::<Target>(input["target"].clone()) {
+                let desc = match parse_target(&input["target"]).ok_or(()) {
                     Ok(Target::Ref { r }) => self
                         .js(tab_id, &format!("__edwin.describeRef({})", json!(r)))
                         .await
@@ -771,8 +800,9 @@ impl Browser {
                 .to_string()
         };
         let target = || {
-            serde_json::from_value::<Target>(input["target"].clone())
-                .map_err(|_| anyhow!("Error: target must be a coordinate or ref target."))
+            parse_target(&input["target"]).ok_or_else(|| {
+                anyhow!("Error: target must be a ref ({{\"type\": \"ref\", \"ref\": \"ref_3\"}}) or a coordinate ({{\"type\": \"coordinate\", \"x\": 100, \"y\": 200}}).")
+            })
         };
         let done = |t: String| {
             Ok(Step::Done {
@@ -855,8 +885,8 @@ impl Browser {
                 done(format!("{} done.", name))
             }
             "left_click_drag" => {
-                let from: Target = serde_json::from_value(input["from"].clone())
-                    .map_err(|_| anyhow!("Error: from must be a coordinate target."))?;
+                let from = parse_target(&input["from"])
+                    .ok_or_else(|| anyhow!("Error: from must be a coordinate target."))?;
                 let to = target()?;
                 let (x0, y0) = self.point(tab_id, &from).await.map_err(|e| anyhow!(e))?;
                 let (x1, y1) = self.point(tab_id, &to).await.map_err(|e| anyhow!(e))?;
@@ -876,14 +906,24 @@ impl Browser {
                 done("Dragged.".into())
             }
             "scroll" => {
-                let t = target()?;
-                let (x, y) = self.point(tab_id, &t).await.map_err(|e| anyhow!(e))?;
+                // Without a target, scroll the middle of the viewport.
+                let (x, y) = match parse_target(&input["target"]) {
+                    Some(t) => self.point(tab_id, &t).await.map_err(|e| anyhow!(e))?,
+                    None => {
+                        let (w, h, ..) = self.metrics(tab_id).await?;
+                        (w / 2.0, h / 2.0)
+                    }
+                };
                 let amount = input
                     .get("scroll_amount")
                     .and_then(Value::as_f64)
                     .unwrap_or(3.0)
                     .clamp(1.0, 10.0);
-                let dir = s("scroll_direction");
+                let dir = if input.get("scroll_direction").is_some() {
+                    s("scroll_direction")
+                } else {
+                    s("direction")
+                };
                 let (dx, dy) = match dir.as_str() {
                     "up" => (0.0, -amount * 100.0),
                     "down" => (0.0, amount * 100.0),
@@ -1423,6 +1463,27 @@ mod tests {
         assert!(enter_is_consequential(&login));
         let filter = json!({"editable": true, "multiline": false, "inForm": false, "name": "필터"});
         assert!(!enter_is_consequential(&filter));
+    }
+
+    #[test]
+    fn parses_targets() {
+        let r = |s: &str| Some(Target::Ref { r: s.into() });
+        assert_eq!(
+            parse_target(&json!({"type": "ref", "ref": "ref_3"})),
+            r("ref_3")
+        );
+        assert_eq!(parse_target(&json!({"ref": "ref_3"})), r("ref_3"));
+        assert_eq!(parse_target(&json!("[ref_3]")), r("ref_3"));
+        assert_eq!(
+            parse_target(&json!({"type": "coordinate", "x": 10, "y": "20"})),
+            Some(Target::Coordinate { x: 10.0, y: 20.0 })
+        );
+        assert_eq!(
+            parse_target(&json!([5, 6])),
+            Some(Target::Coordinate { x: 5.0, y: 6.0 })
+        );
+        assert_eq!(parse_target(&json!({})), None);
+        assert_eq!(parse_target(&Value::Null), None);
     }
 
     #[test]

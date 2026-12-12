@@ -58,6 +58,15 @@ async fn main() {
         settings.scan_roots = roots.split(':').map(str::to_string).collect();
     }
     let log_dir = std::env::temp_dir().join("edwin-cli-logs");
+    // LLM: OPENAI_BASE_URL, EDWIN_LLM_MODEL and OPENAI_API_KEY are read by
+    // Context; headers ("Name: value" lines) and vision come from here.
+    if let Ok(h) = std::env::var("EDWIN_LLM_HEADERS") {
+        settings.llm.headers = h.replace("\\n", "\n");
+    }
+    if let Ok(v) = std::env::var("EDWIN_LLM_KEY_HEADER") {
+        settings.llm.api_key_header = v;
+    }
+    settings.llm.vision = std::env::var("EDWIN_LLM_VISION").map_or(true, |v| v != "0");
     if let Ok(b) = std::env::var("EDWIN_BROWSER") {
         settings.browser = b;
     }
@@ -139,14 +148,15 @@ async fn main() {
                         }
                     }
                 }
-                Prompt::ApiKey { message } => {
+                Prompt::LlmSetup { message } => {
                     println!("{message}");
-                    let k = ask("Claude API 키 (빈 줄 = 취소):");
+                    println!("(OPENAI_BASE_URL, EDWIN_LLM_MODEL 환경 변수로 설정합니다)");
+                    let k = ask("API 키 (빈 줄 = 취소):");
                     if k.is_empty() {
                         jobs.cancel(&id);
                         continue;
                     }
-                    let _ = jobs.context().secrets.set(Secret::AnthropicKey, &k);
+                    let _ = jobs.context().secrets.set(Secret::LlmApiKey, &k);
                     Response::Retry
                 }
                 Prompt::Ask { question, login } => {
@@ -253,7 +263,8 @@ async fn main() {
                 }
                 Some(JobResult::Browser(r)) => {
                     println!(
-                        "요청 {}회 · 동작 {}회 · 사이트 {:?} · 토큰 입력 {} (캐시 {}) / 출력 {}",
+                        "{} · 요청 {}회 · 동작 {}회 · 사이트 {:?} · 토큰 입력 {} (캐시 {}) / 출력 {}",
+                        r.model,
                         r.turns,
                         r.actions,
                         r.sites,

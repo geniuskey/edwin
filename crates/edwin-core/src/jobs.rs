@@ -396,20 +396,17 @@ impl OutputSink<'_> {
 
 async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
     jc.start_step("interpret", "요청 해석", StepKind::Read);
-    let settings = jc.ctx().settings();
-    let key = settings
-        .use_claude
-        .then(|| jc.ctx().anthropic_key())
-        .flatten();
     let mut note = String::new();
-    if let Some(key) = key {
+    if jc.ctx().settings().use_llm
+        && let Ok(cfg) = jc.ctx().llm()
+    {
         let r = tokio::select! {
-            r = crate::claude::interpret(&jc.ctx().http, &key, request) => Some(r),
+            r = crate::llm::interpret(&jc.ctx().http, &cfg, request) => Some(r),
             _ = jc.cancel.cancelled() => None,
         };
         match r {
-            Some(Ok(i)) => return finish_interpret(jc, i, ""),
-            Some(Err(e)) => note = format!(" (Claude 해석 실패: {e})"),
+            Some(Ok(i)) => return finish_interpret(jc, i, &format!(" ({})", cfg.model)),
+            Some(Err(e)) => note = format!(" (LLM 해석 실패: {e})"),
             None => {}
         }
     }
@@ -418,8 +415,8 @@ async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
 
 fn finish_interpret(jc: &JobCtx, i: intent::Interpretation, note: &str) -> intent::Interpretation {
     let task = i.intent.task();
-    let by = if i.by == "claude" {
-        "Claude로 해석"
+    let by = if i.by == "llm" {
+        "LLM으로 해석"
     } else {
         "규칙으로 해석"
     };

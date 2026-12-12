@@ -197,3 +197,5 @@ select {
   padding: 7px 9px; border-radius: 7px; border: 1px solid var(--line);
   background: var(--panel-2); color: var(--text); font: inherit;
 }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 6px; }
+.settings textarea { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }

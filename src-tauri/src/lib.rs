@@ -191,8 +191,8 @@ fn clear_finished(app: AppHandle, state: tauri::State<'_, AppState>) {
 struct SettingsView {
     settings: Settings,
     active_hotkey: Option<String>,
-    anthropic_key_stored: bool,
-    anthropic_key_from_env: bool,
+    llm_key_stored: bool,
+    llm_key_from_env: bool,
     github_token_stored: bool,
     /// The browser web tasks would use with the current setting.
     browser_path: Option<String>,
@@ -206,8 +206,8 @@ fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsVi
     SettingsView {
         settings: ctx.settings(),
         active_hotkey: state.hotkey.lock().unwrap().clone(),
-        anthropic_key_stored: ctx.secrets.get(Secret::AnthropicKey).is_some(),
-        anthropic_key_from_env: std::env::var("ANTHROPIC_API_KEY").is_ok_and(|k| !k.is_empty()),
+        llm_key_stored: ctx.secrets.get(Secret::LlmApiKey).is_some(),
+        llm_key_from_env: std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty()),
         github_token_stored: ctx.secrets.get(Secret::GitHubToken).is_some(),
         browser_path: edwin_core::browser::find_executable(&ctx.settings().browser)
             .map(|p| p.display().to_string()),
@@ -222,6 +222,7 @@ fn save_settings(
     state: tauri::State<'_, AppState>,
     settings: Settings,
 ) -> Result<(), String> {
+    edwin_core::llm::parse_headers(&settings.llm.headers).map_err(|e| format!("추가 헤더: {e}"))?;
     let hotkey_changed = state.hotkey.lock().unwrap().as_deref() != Some(settings.hotkey.as_str());
     if hotkey_changed {
         register_hotkey(&app, &settings.hotkey)?;
@@ -307,13 +308,33 @@ fn github_disconnect(state: tauri::State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_anthropic_key(state: tauri::State<'_, AppState>, key: Option<String>) -> Result<(), String> {
+fn set_llm_key(state: tauri::State<'_, AppState>, key: Option<String>) -> Result<(), String> {
     let secrets = &state.jobs.context().secrets;
     match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
-        Some(k) => secrets.set(Secret::AnthropicKey, &k),
-        None => secrets.delete(Secret::AnthropicKey),
+        Some(k) => secrets.set(Secret::LlmApiKey, &k),
+        None => secrets.delete(Secret::LlmApiKey),
     }
     .map_err(|e| e.to_string())
+}
+
+/// Send a short request with the saved LLM settings; returns a status line.
+#[tauri::command]
+async fn llm_test(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let ctx = state.jobs.context().clone();
+    let cfg = ctx.llm()?;
+    let (reply, took) = edwin_core::llm::test(&ctx.http, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "연결됨: {} · {:.1}초 · 응답 “{}”",
+        cfg.model,
+        took.as_secs_f32(),
+        if reply.is_empty() {
+            "(빈 응답)"
+        } else {
+            reply.as_str()
+        }
+    ))
 }
 
 /// Open Edwin's own browser window, e.g. to sign in to sites before a web task.
@@ -505,7 +526,8 @@ pub fn run() {
             github_status,
             github_connect,
             github_disconnect,
-            set_anthropic_key,
+            set_llm_key,
+            llm_test,
             open_browser,
             hide_window,
             set_pinned,

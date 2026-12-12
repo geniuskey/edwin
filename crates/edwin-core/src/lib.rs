@@ -5,11 +5,11 @@
 mod actions_job;
 pub mod browser;
 mod browser_job;
-pub mod claude;
 pub mod context;
 pub mod github;
 pub mod intent;
 pub mod jobs;
+pub mod llm;
 pub mod model;
 pub mod period;
 pub mod repos;

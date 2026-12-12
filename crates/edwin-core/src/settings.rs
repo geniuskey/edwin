@@ -12,8 +12,11 @@ pub struct Settings {
     pub scan_roots: Vec<String>,
     /// GitHub REST base URL; change for GitHub Enterprise Server.
     pub github_api: String,
-    /// Interpret requests with Claude when an API key is available.
-    pub use_claude: bool,
+    /// Interpret requests with the LLM when one is configured.
+    #[serde(alias = "useClaude")]
+    pub use_llm: bool,
+    /// OpenAI-compatible API used to interpret requests and run web tasks.
+    pub llm: LlmSettings,
     /// Hide the launcher when it loses focus.
     pub hide_on_blur: bool,
     /// Browser for web tasks: "auto", "edge", "chrome" or a path to the executable.
@@ -26,9 +29,39 @@ impl Default for Settings {
             hotkey: "Ctrl+Alt+Space".into(),
             scan_roots: vec![],
             github_api: "https://api.github.com".into(),
-            use_claude: true,
+            use_llm: true,
+            llm: LlmSettings::default(),
             hide_on_blur: true,
             browser: "auto".into(),
+        }
+    }
+}
+
+/// An OpenAI-compatible Chat Completions API. The key itself lives in the
+/// credential store ([`Secret::LlmApiKey`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LlmSettings {
+    /// e.g. https://api.openai.com/v1, http://localhost:11434/v1. A query
+    /// string (Azure's api-version) is kept. Empty: OPENAI_BASE_URL, else OpenAI.
+    pub base_url: String,
+    pub model: String,
+    /// Header that carries the key: "Authorization" (Bearer) or e.g. "api-key".
+    pub api_key_header: String,
+    /// Extra headers, one "Name: value" per line; values may use ${ENV_VAR}.
+    pub headers: String,
+    /// The model accepts images, so web tasks can use screenshots.
+    pub vision: bool,
+}
+
+impl Default for LlmSettings {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            model: String::new(),
+            api_key_header: "Authorization".into(),
+            headers: String::new(),
+            vision: true,
         }
     }
 }
@@ -58,14 +91,14 @@ impl Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Secret {
     GitHubToken,
-    AnthropicKey,
+    LlmApiKey,
 }
 
 impl Secret {
     fn account(self) -> &'static str {
         match self {
             Self::GitHubToken => "github-token",
-            Self::AnthropicKey => "anthropic-api-key",
+            Self::LlmApiKey => "llm-api-key",
         }
     }
 }

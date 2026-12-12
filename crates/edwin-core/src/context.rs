@@ -1,6 +1,7 @@
 //! Shared services for jobs: HTTP client, settings, secrets, PATH, logs.
 
 use crate::browser::BrowserManager;
+use crate::llm::LlmConfig;
 use crate::settings::{Secret, SecretStore, Settings};
 use crate::shell::{self, ShellEnv};
 use std::path::PathBuf;
@@ -75,11 +76,39 @@ impl Context {
         Ok(())
     }
 
-    pub fn anthropic_key(&self) -> Option<String> {
+    /// The API key: stored in Edwin, else OPENAI_API_KEY.
+    pub fn llm_key(&self) -> Option<String> {
         self.secrets
-            .get(Secret::AnthropicKey)
-            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+            .get(Secret::LlmApiKey)
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
             .filter(|k| !k.trim().is_empty())
+    }
+
+    /// The LLM settings resolved for a call. Err explains what is missing.
+    /// Empty settings fall back to OPENAI_BASE_URL (else OpenAI) and EDWIN_LLM_MODEL.
+    pub fn llm(&self) -> Result<LlmConfig, String> {
+        let s = self.settings().llm;
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let base_url = Some(s.base_url.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| env("OPENAI_BASE_URL"))
+            .unwrap_or_else(|| "https://api.openai.com/v1".into());
+        let model = Some(s.model.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| env("EDWIN_LLM_MODEL"))
+            .ok_or("LLM 모델이 설정되지 않았습니다")?;
+        let headers = crate::llm::parse_headers(&s.headers)
+            .map_err(|e| format!("추가 헤더 설정 오류: {e}"))?;
+        let cfg = LlmConfig {
+            base_url,
+            model,
+            api_key: self.llm_key(),
+            key_header: s.api_key_header,
+            headers,
+            vision: s.vision,
+        };
+        cfg.endpoint()?;
+        Ok(cfg)
     }
 
     /// The token to use for GitHub, in order: stored in Edwin, environment,

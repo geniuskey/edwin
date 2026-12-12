@@ -119,9 +119,9 @@ pub enum Prompt {
     },
     #[serde(rename_all = "camelCase")]
     ConnectGitHub { message: String },
-    /// A Claude API key is needed (web tasks).
+    /// The LLM API is not configured or refused the settings (web tasks).
     #[serde(rename_all = "camelCase")]
-    ApiKey { message: String },
+    LlmSetup { message: String },
     /// A free-text question from the web agent. `login`: the user should
     /// sign in in Edwin's browser window, then answer.
     #[serde(rename_all = "camelCase")]
@@ -240,21 +240,22 @@ pub struct FailuresReport {
 pub struct TokenUsage {
     pub input: u64,
     pub output: u64,
+    /// Prompt tokens served from the provider's cache, when reported.
     pub cache_read: u64,
-    pub cache_write: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserReport {
     pub goal: String,
-    /// Claude's final answer, plain text.
+    /// The model's final answer, plain text.
     pub answer: Option<String>,
     pub turns: u32,
     pub actions: u32,
     /// Hosts the browser visited.
     pub sites: Vec<String>,
     pub final_url: Option<String>,
+    pub model: String,
     pub usage: TokenUsage,
 }
 
@@ -277,7 +278,7 @@ pub struct Job {
     pub task: String,
     /// Where it runs: a repository path, "GitHub: user", "이 PC".
     pub target: Option<String>,
-    /// "claude" or "rules": how the request was interpreted.
+    /// "llm" or "rules": how the request was interpreted.
     pub interpreted_by: String,
     pub status: JobStatus,
     pub steps: Vec<Step>,

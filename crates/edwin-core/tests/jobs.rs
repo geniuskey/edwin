@@ -35,7 +35,7 @@ fn fixture(build_script: &str) -> std::path::PathBuf {
 fn manager(root: &std::path::Path) -> (JobManager, mpsc::UnboundedReceiver<Job>) {
     let settings = Settings {
         scan_roots: vec![root.display().to_string()],
-        use_claude: false,
+        use_llm: false,
         ..Settings::default()
     };
     let ctx = Arc::new(Context::new(

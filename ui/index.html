@@ -92,15 +92,33 @@
             </p>
           </div>
 
-          <h3>Claude API</h3>
+          <h3>LLM API (OpenAI 호환)</h3>
           <div class="field">
-            <label><input id="use-claude" type="checkbox" /> Claude API로 요청 해석 (키가 없으면 내장 규칙 사용)</label>
+            <p class="hint" style="margin-top:0">요청 해석과 웹 작업에 씁니다. OpenAI 호환 Chat Completions API라면 사내 게이트웨이, Azure OpenAI, vLLM, Ollama, LM Studio 모두 됩니다. 웹 작업에는 도구 호출(function calling)을 지원하는 모델이 필요합니다.</p>
+            <label for="llm-url">API 주소</label>
+            <input id="llm-url" type="text" placeholder="https://api.openai.com/v1" />
+            <p class="hint">끝에 /chat/completions를 붙여 호출합니다. Azure처럼 ?api-version=…이 있으면 그대로 둡니다.</p>
+            <label for="llm-model">모델</label>
+            <input id="llm-model" type="text" placeholder="모델 이름" />
+            <label for="llm-key">API 키</label>
             <div class="row">
-              <input id="anthropic-key" type="password" placeholder="Anthropic API 키 (sk-ant-…)" />
-              <button id="anthropic-save" class="btn">저장</button>
-              <button id="anthropic-clear" class="btn ghost">삭제</button>
+              <input id="llm-key" type="password" placeholder="새 키 입력" />
+              <button id="llm-key-save" class="btn">저장</button>
+              <button id="llm-key-clear" class="btn ghost">삭제</button>
             </div>
-            <p id="anthropic-state" class="hint"></p>
+            <p id="llm-key-state" class="hint"></p>
+            <label for="llm-key-header">키를 보낼 헤더</label>
+            <input id="llm-key-header" type="text" placeholder="Authorization" />
+            <p class="hint">Authorization이면 “Bearer 키”로, 다른 이름(예: api-key)이면 키를 그대로 보냅니다.</p>
+            <label for="llm-headers">추가 헤더 (한 줄에 하나, 이름: 값)</label>
+            <textarea id="llm-headers" rows="3" spellcheck="false" placeholder="X-Team: platform&#10;X-Gateway-Token: ${GATEWAY_TOKEN}"></textarea>
+            <p class="hint">값에 ${환경변수}를 쓰면 호출할 때 그 값으로 바꿉니다. 이 칸은 설정 파일에 그대로 저장되므로, 비밀 값은 환경 변수나 API 키 칸을 쓰세요.</p>
+            <label><input id="llm-vision" type="checkbox" /> 이미지 입력 지원 모델 (웹 작업에서 스크린샷 사용)</label>
+            <label><input id="use-llm" type="checkbox" /> 요청 해석에도 LLM 사용 (끄거나 실패하면 내장 규칙)</label>
+            <div class="row" style="margin-top:6px">
+              <button id="llm-test" class="btn">연결 테스트</button>
+              <span id="llm-test-msg" class="hint"></span>
+            </div>
           </div>
 
           <div class="actions">

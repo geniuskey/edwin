@@ -30,17 +30,19 @@ Edwin은 Windows 어디에서든 단축키로 불러, 자연어로 웹 작업과
 
 **웹 작업(브라우저 자동화)**: `Hacker News 첫 페이지에서 인기 글 5개를 골라 한 줄씩 요약해줘.`, `사내 포털에서 이번 주 회의실 예약 현황 알려줘.`
 
-- Claude가 Edwin 전용 프로필로 띄운 Microsoft Edge(없으면 Chrome)를 조작합니다. Claude API의 공식 브라우저 도구 세트(`browser_toolset_20260801`)를 쓰고, Edwin이 DevTools 프로토콜로 각 동작을 실행합니다.
+- 설정한 LLM이 Edwin 전용 프로필로 띄운 Microsoft Edge(없으면 Chrome)를 조작합니다. 이동, 페이지 읽기, 찾기, 클릭, 입력, 키, 양식, 스크롤, 탭, 스크린샷을 함수 도구(function calling)로 제공하고, Edwin이 DevTools 프로토콜로 각 동작을 실행합니다. 이미지 입력을 지원하지 않는 모델이면 스크린샷 없이 페이지 구조와 글만으로 작업합니다.
 - 평소 쓰는 브라우저와 프로필이 분리되어 있습니다. 로그인이 필요하면 Edwin이 브라우저 창을 앞으로 가져오고, 사용자가 직접 로그인한 뒤 ‘로그인했어요’를 누르면 이어서 진행합니다. 설정의 ‘Edwin 브라우저 열기’로 미리 로그인해 둘 수도 있으며, 로그인 상태는 프로필에 남습니다.
 - 페이지 읽기, 이동, 스크롤, 검색은 바로 실행합니다. 결과가 남는 동작(보내기·게시·제출·구매·삭제 같은 버튼 클릭, 메시지 입력란이나 POST 양식에서 Enter)은 실행 전에 사이트와 동작을 보여 주고 확인을 받습니다. ‘이 사이트는 이번 작업 동안 다시 묻지 않기’를 고를 수 있습니다. 실행한 동작은 ‘적용된 변경’에 남습니다.
-- 비밀번호 입력란에는 입력하지 않습니다. http·https가 아닌 주소(`file:`, `javascript:` 등)로는 이동하지 않습니다. 페이지 안의 글은 지시가 아니라 데이터로 다루도록 Claude에 지시합니다.
-- Claude가 사용자만 정할 수 있는 것을 물으면 그 자리에서 답할 수 있습니다. 끝나면 결과 요약, 방문한 사이트, 요청 횟수와 토큰 사용량을 보여 줍니다.
+- 비밀번호 입력란에는 입력하지 않습니다. http·https가 아닌 주소(`file:`, `javascript:` 등)로는 이동하지 않습니다. 페이지 안의 글은 지시가 아니라 데이터로 다루도록 모델에 지시합니다.
+- 모델이 사용자만 정할 수 있는 것을 물으면 그 자리에서 답할 수 있습니다. 끝나면 결과 요약, 방문한 사이트, 요청 횟수와 토큰 사용량을 보여 줍니다.
 - 웹 작업은 한 번에 하나씩 실행합니다. 다른 웹 작업이 있으면 끝날 때까지 기다립니다.
 
 ### 계정과 키
 
 - **GitHub**: 이 순서로 찾습니다. ① 설정에서 넣은 토큰(Windows 자격 증명 관리자에 보관) ② 환경 변수 `GITHUB_TOKEN`/`GH_TOKEN` ③ GitHub CLI 로그인(`gh auth login`). 클래식 토큰은 `repo` 권한, 세분화된 토큰은 Actions·Metadata 읽기 권한이 필요합니다. GitHub Enterprise Server는 설정에서 API 주소를 `https://호스트/api/v3`로 바꿉니다.
-- **Claude**: Anthropic API 키를 설정에 넣거나 `ANTHROPIC_API_KEY`가 있으면 요청을 Claude(`claude-opus-5-5`, 구조화 출력)로 해석합니다. 키가 없거나 호출이 실패하면 내장 규칙으로 해석하므로 개발환경 셋업과 Actions 조회는 키 없이도 동작합니다. 웹 작업에는 키가 필요하며, 없으면 작업 화면에서 바로 입력할 수 있습니다. 요청이 안전 분류기에 걸리면 API가 다른 모델로 다시 시도하도록 서버 측 fallback을 켜 두었습니다. `ANTHROPIC_BASE_URL`로 API 주소를 바꿀 수 있습니다(사내 프록시 등).
+- **LLM API**: OpenAI 호환 Chat Completions API를 씁니다(OpenAI, Azure OpenAI, 사내 LLM 게이트웨이, vLLM, Ollama, LM Studio 등). 설정에서 API 주소, 모델, API 키(Windows 자격 증명 관리자에 보관), 키를 보낼 헤더(`Authorization`이면 `Bearer 키`, `api-key` 같은 다른 이름이면 키 그대로), 추가 헤더(한 줄에 `이름: 값`, 값에 `${환경변수}` 사용 가능)를 정하고 ‘연결 테스트’로 확인합니다. 설정이 비어 있으면 `OPENAI_BASE_URL`, `EDWIN_LLM_MODEL`, `OPENAI_API_KEY` 환경 변수를 씁니다.
+  - 요청 해석: JSON 스키마 응답(`response_format`)으로 해석하고, 서버가 지원하지 않으면 일반 응답에서 JSON을 읽습니다. LLM이 없거나 실패하면 내장 규칙으로 해석하므로 개발환경 셋업과 Actions 조회는 LLM 없이도 동작합니다.
+  - 웹 작업: 도구 호출을 지원하는 모델이 필요합니다. 설정이 없으면 작업 화면에서 바로 입력할 수 있습니다. 긴 작업에서 대화가 커지지 않도록 최근 스크린샷 2장만 남기고, 오래된 긴 도구 결과는 줄여서 보냅니다.
 
 ## 빌드
 
@@ -64,7 +66,7 @@ pnpm build      # 설치 파일(NSIS, MSI) 만들기: target/release/bundle/
 ```
 crates/edwin-core/   작업 엔진 (Tauri와 무관, 단독 테스트 가능)
   intent.rs          요청 해석 (내장 규칙)
-  claude.rs          요청 해석 (Claude API, 선택)
+  llm.rs             OpenAI 호환 API 호출, 헤더, 요청 해석
   repos.rs           로컬 Git 저장소 찾기와 순위
   requirements.rs    저장소 파일에서 필요한 도구·버전·빌드 명령 읽기
   tools.rs           도구 버전 확인, winget/brew 설치 계획
@@ -75,8 +77,9 @@ crates/edwin-core/   작업 엔진 (Tauri와 무관, 단독 테스트 가능)
   setup_job.rs       개발환경 셋업 작업
   actions_job.rs     Actions 실패 조회 작업
   browser/           브라우저 실행기: DevTools 프로토콜 클라이언트, 도구 세트 동작,
-                     페이지 읽기(page.js), 키 입력, 확인이 필요한 동작 판별
-  browser_job.rs     웹 작업 (Claude 에이전트 루프, 확인 게이트)
+                     페이지 읽기(page.js), 키 입력, 함수 도구 정의(tools.rs),
+                     확인이 필요한 동작 판별
+  browser_job.rs     웹 작업 (LLM 에이전트 루프, 확인 게이트)
 src-tauri/           트레이, 전역 단축키, 입력창, 알림, 명령
 ui/                  입력창 화면
 ```
@@ -89,6 +92,9 @@ ui/                  입력창 화면
 cargo test --workspace
 # 실제 요청을 터미널에서 실행 (선택·승인은 표준 입력으로 응답)
 cargo run -p edwin-core --example cli -- "이번 주에 실패한 Actions를 모아줘"
+# LLM을 쓰는 요청 (예: 로컬 Ollama)
+OPENAI_BASE_URL=http://localhost:11434/v1 EDWIN_LLM_MODEL=<모델> \
+  cargo run -p edwin-core --example cli -- "Hacker News 인기 글 5개 요약해줘"
 # 브라우저 실행기만 시험: 한 줄에 하나씩 {"name": "navigate", "input": {"url": "example.com"}}
 cargo run -p edwin-core --example browser_probe -- calls.jsonl
 ```

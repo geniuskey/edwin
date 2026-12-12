@@ -114,7 +114,7 @@ function jobBody(job) {
     <dl class="meta">
       <dt>할 일</dt><dd>${esc(job.task)}</dd>
       <dt>실행 대상</dt><dd>${esc(job.target || "확인 중")}</dd>
-      <dt>해석</dt><dd>${job.interpretedBy === "claude" ? "Claude" : "내장 규칙"}</dd>
+      <dt>해석</dt><dd>${job.interpretedBy === "llm" ? "LLM" : "내장 규칙"}</dd>
     </dl>
     ${job.prompt ? promptCard(job) : ""}
     ${outcomeCard(job)}
@@ -128,7 +128,7 @@ function jobBody(job) {
 function stepItem(job, s) {
   const key = `${job.id}/${s.id}`;
   const hasOut = s.output || s.command;
-  // Claude's progress notes between browser actions.
+  // The model's notes between browser actions.
   if (s.id.startsWith("note-")) return `<li class="step note">${esc(s.title)}</li>`;
   return `
     <li class="step">
@@ -199,22 +199,28 @@ function promptCard(job) {
         </div>
       </div>`;
   }
-  if (p.type === "apiKey") {
+  if (p.type === "llmSetup") {
     return `
       <div class="card attention">
         <h4>${esc(p.message)}</h4>
-        <div class="row">
-          <input type="password" id="akey-${job.id}" data-enter="save-key" placeholder="Anthropic API 키 (sk-ant-…)" />
-          <button class="btn primary" data-action="save-key">저장하고 계속</button>
+        <div class="grid2">
+          <input type="text" id="llm-url-${job.id}" placeholder="API 주소 (기본: https://api.openai.com/v1)" />
+          <input type="text" id="llm-model-${job.id}" placeholder="모델 (예: 게이트웨이의 모델 이름)" />
+          <input type="password" id="llm-key-${job.id}" data-enter="save-llm" placeholder="API 키 (필요 없으면 비워 두기)" />
+          <button class="btn primary" data-action="save-llm">저장하고 계속</button>
         </div>
-        <p class="hint">키는 Windows 자격 증명 관리자에 보관합니다. Claude Console(console.anthropic.com)에서 만들 수 있습니다.</p>
-        <div class="actions"><button class="btn ghost" data-action="cancel">취소</button></div>
+        <p class="hint">OpenAI 호환 Chat Completions API라면 어디든 됩니다(사내 게이트웨이, Azure OpenAI, vLLM, Ollama 등). 키 헤더 이름이나 추가 헤더는 설정에서 바꿉니다.</p>
+        <div class="actions">
+          <button class="btn" data-action="open-settings">설정 열기</button>
+          <button class="btn" data-action="retry">다시 시도</button>
+          <button class="btn ghost" data-action="cancel">취소</button>
+        </div>
       </div>`;
   }
   if (p.type === "ask") {
     return `
       <div class="card attention">
-        <h4>${p.login ? "로그인이 필요합니다" : "Claude의 질문"}</h4>
+        <h4>${p.login ? "로그인이 필요합니다" : "AI의 질문"}</h4>
         <p class="question">${esc(p.question)}</p>
         ${
           p.login
@@ -331,11 +337,10 @@ function resultSection(job) {
   }
   if (r.type === "browser") {
     const u = r.usage;
-    const total = u.input + u.cacheRead + u.cacheWrite;
     return `
       ${r.answer ? `<h4 style="margin:12px 0 6px">결과</h4><div class="answer">${esc(r.answer)}</div>` : ""}
-      <p class="muted">요청 ${r.turns}회 · 브라우저 동작 ${r.actions}회${r.sites.length ? ` · 방문: ${r.sites.map(esc).join(", ")}` : ""}
-        · 토큰 입력 ${total.toLocaleString()} (캐시 ${u.cacheRead.toLocaleString()}) / 출력 ${u.output.toLocaleString()}</p>
+      <p class="muted">${esc(r.model)} · 요청 ${r.turns}회 · 브라우저 동작 ${r.actions}회${r.sites.length ? ` · 방문: ${r.sites.map(esc).join(", ")}` : ""}
+        · 토큰 입력 ${u.input.toLocaleString()}${u.cacheRead ? ` (캐시 ${u.cacheRead.toLocaleString()})` : ""} / 출력 ${u.output.toLocaleString()}</p>
       ${r.finalUrl ? `<button class="link" data-action="show-browser">브라우저 창 보기</button>` : ""}`;
   }
   if (r.type === "actionsFailures") {
@@ -431,13 +436,18 @@ jobsEl.addEventListener("click", async (e) => {
     case "retry":
       await respond(id, { type: "retry" });
       break;
-    case "save-key": {
-      const key = jobEl.querySelector(`#akey-${CSS.escape(id)}`).value.trim();
-      if (!key) return toast("API 키를 입력하세요");
-      await call("set_anthropic_key", { key });
+    case "save-llm": {
+      const q = (k) => jobEl.querySelector(`#${k}-${CSS.escape(id)}`).value.trim();
+      const v = await call("get_settings");
+      const settings = { ...v.settings, llm: { ...v.settings.llm, baseUrl: q("llm-url") || v.settings.llm.baseUrl, model: q("llm-model") || v.settings.llm.model } };
+      await call("save_settings", { settings });
+      if (q("llm-key")) await call("set_llm_key", { key: q("llm-key") });
       await respond(id, { type: "retry" });
       break;
     }
+    case "open-settings":
+      showSettings();
+      break;
     case "answer": {
       const text = jobEl.querySelector(`#answer-${CSS.escape(id)}`).value.trim();
       if (!text) return toast("답변을 입력하세요");
@@ -557,7 +567,14 @@ async function showSettings() {
   $("#hide-on-blur").checked = v.settings.hideOnBlur;
   $("#scan-roots").value = v.settings.scanRoots.join("\n");
   $("#gh-api").value = v.settings.githubApi;
-  $("#use-claude").checked = v.settings.useClaude;
+  state.settings = v.settings;
+  $("#use-llm").checked = v.settings.useLlm;
+  $("#llm-url").value = v.settings.llm.baseUrl;
+  $("#llm-model").value = v.settings.llm.model;
+  $("#llm-key-header").value = v.settings.llm.apiKeyHeader;
+  $("#llm-headers").value = v.settings.llm.headers;
+  $("#llm-vision").checked = v.settings.llm.vision;
+  $("#llm-test-msg").textContent = "";
   const b = v.settings.browser || "auto";
   const preset = ["auto", "edge", "chrome"].includes(b);
   $("#browser-choice").value = preset ? b : "custom";
@@ -567,11 +584,11 @@ async function showSettings() {
     ? `사용할 브라우저: ${v.browserPath}`
     : "브라우저를 찾지 못했습니다. Edge나 Chrome을 설치하거나 경로를 직접 지정하세요.";
   $("#browser-profile").textContent = v.browserProfile;
-  $("#anthropic-state").textContent = v.anthropicKeyStored
+  $("#llm-key-state").textContent = v.llmKeyStored
     ? "API 키가 저장되어 있습니다."
-    : v.anthropicKeyFromEnv
-      ? "환경 변수 ANTHROPIC_API_KEY를 사용합니다."
-      : "API 키가 없어 내장 규칙으로 해석합니다. 웹 작업에는 키가 필요합니다.";
+    : v.llmKeyFromEnv
+      ? "환경 변수 OPENAI_API_KEY를 사용합니다."
+      : "저장된 API 키가 없습니다. 키가 필요 없는 서버(로컬 모델 등)면 비워 두세요.";
   $("#version").textContent = `v${v.version}`;
   $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
   refreshGitHub();
@@ -598,11 +615,20 @@ $("#toggle-settings").addEventListener("click", () => ($("#settings").hidden ? s
 $("#settings-close").addEventListener("click", showJobs);
 $("#settings-save").addEventListener("click", async () => {
   const settings = {
+    // Keep fields this form doesn't show.
+    ...state.settings,
     hotkey: $("#hotkey").value.trim() || "Ctrl+Alt+Space",
     hideOnBlur: $("#hide-on-blur").checked,
     scanRoots: $("#scan-roots").value.split("\n").map((s) => s.trim()).filter(Boolean),
     githubApi: $("#gh-api").value.trim() || "https://api.github.com",
-    useClaude: $("#use-claude").checked,
+    useLlm: $("#use-llm").checked,
+    llm: {
+      baseUrl: $("#llm-url").value.trim(),
+      model: $("#llm-model").value.trim(),
+      apiKeyHeader: $("#llm-key-header").value.trim() || "Authorization",
+      headers: $("#llm-headers").value,
+      vision: $("#llm-vision").checked,
+    },
     browser: $("#browser-choice").value === "custom" ? $("#browser-path").value.trim() || "auto" : $("#browser-choice").value,
   };
   try {
@@ -623,14 +649,25 @@ $("#gh-disconnect").addEventListener("click", async () => {
   await call("github_disconnect");
   refreshGitHub();
 });
-$("#anthropic-save").addEventListener("click", async () => {
-  await call("set_anthropic_key", { key: $("#anthropic-key").value });
-  $("#anthropic-key").value = "";
+$("#llm-key-save").addEventListener("click", async () => {
+  await call("set_llm_key", { key: $("#llm-key").value });
+  $("#llm-key").value = "";
   showSettings();
 });
-$("#anthropic-clear").addEventListener("click", async () => {
-  await call("set_anthropic_key", { key: null });
+$("#llm-key-clear").addEventListener("click", async () => {
+  await call("set_llm_key", { key: null });
   showSettings();
+});
+$("#llm-test").addEventListener("click", async () => {
+  const el = $("#llm-test-msg");
+  el.className = "hint";
+  el.textContent = "저장한 설정으로 요청을 보내는 중… (설정을 바꿨다면 먼저 ‘설정 저장’)";
+  try {
+    el.textContent = await invoke("llm_test");
+  } catch (e) {
+    el.textContent = String(e);
+    el.className = "hint error";
+  }
 });
 $("#browser-choice").addEventListener("change", () => {
   $("#browser-path").hidden = $("#browser-choice").value !== "custom";
