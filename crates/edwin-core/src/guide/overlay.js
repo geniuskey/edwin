@@ -21,6 +21,9 @@
     raf: 0,
     target: null,
     confettiUntil: 0,
+    // Where the user dragged the bubble: { idx, x, y }, kept for that step only.
+    moved: JSON.parse(sessionStorage.getItem("edwin-guide-pos") || "null"),
+    dragging: null,
   };
 
   const norm = (s) => String(s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
@@ -184,6 +187,8 @@
       background: #fff; border-radius: 16px; border: 3px solid #2b2d6e;
       box-shadow: 0 6px 0 #2b2d6e, 0 18px 40px rgba(0,0,0,.35); overflow: hidden;
       transition: left .25s ease, top .25s ease; }
+    .bubble.dragging { transition: none; user-select: none; }
+    .head { cursor: move; touch-action: none; }
     .bubble.enter { animation: pop .32s cubic-bezier(.2,1.5,.4,1); }
     @keyframes pop { from { transform: scale(.85); opacity: 0 } to { transform: scale(1); opacity: 1 } }
     .head { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: #2b2d6e; color: #fff; }
@@ -234,7 +239,8 @@
   `;
 
   const build = () => {
-    S.host?.remove();
+    // Also any overlay left behind by an Edwin that has since exited.
+    document.querySelectorAll("edwin-guide").forEach((e) => e.remove());
     const host = document.createElement("edwin-guide");
     const root = host.attachShadow({ mode: "closed" });
     const sheet = new CSSStyleSheet();
@@ -271,6 +277,34 @@
           () => (b.textContent = "복사 실패: 직접 선택해 복사하세요"),
         );
       } else S.events.push(ev);
+    });
+    const bubble = S.els.bubble;
+    bubble.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !e.target.closest(".head") || e.target.closest("button")) return;
+      const r = bubble.getBoundingClientRect();
+      S.dragging = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+      bubble.setPointerCapture(e.pointerId);
+      bubble.classList.add("dragging");
+      e.preventDefault();
+    });
+    bubble.addEventListener("pointermove", (e) => {
+      if (!S.dragging) return;
+      S.moved = { idx: S.idx, x: e.clientX - S.dragging.dx, y: e.clientY - S.dragging.dy };
+      place();
+    });
+    const drop = () => {
+      if (!S.dragging) return;
+      S.dragging = null;
+      bubble.classList.remove("dragging");
+      sessionStorage.setItem("edwin-guide-pos", JSON.stringify(S.moved));
+    };
+    bubble.addEventListener("pointerup", drop);
+    bubble.addEventListener("pointercancel", drop);
+    bubble.addEventListener("dblclick", (e) => {
+      if (!e.target.closest(".head") || e.target.closest("button")) return;
+      S.moved = null;
+      sessionStorage.removeItem("edwin-guide-pos");
+      place();
     });
     if (!S.raf) loop();
   };
@@ -315,7 +349,7 @@
     else buttons.push(`<button class="b primary" data-ev="next">다음 ▶</button>`);
 
     bubble.innerHTML = `
-      <div class="head">${avatar()}
+      <div class="head" title="끌어서 옮기기 · 두 번 눌러 제자리로">${avatar()}
         <div class="quest"><b>${esc(S.guide.title)}</b><span>${esc(S.guide.site || "")}</span></div>
         <button class="hbtn" data-ev="min" title="접기">▁</button>
         <button class="hbtn" data-ev="close" title="가이드 끝내기">✕</button>
@@ -381,6 +415,7 @@
       x = vw - bw - 18;
       y = vh - bh - 18;
     }
+    if (S.moved?.idx === S.idx) ({ x, y } = S.moved);
     x = Math.min(Math.max(12, x), vw - bw - 12);
     y = Math.min(Math.max(12, y), vh - bh - 12);
     bubble.style.left = `${x}px`;

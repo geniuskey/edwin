@@ -118,7 +118,7 @@ async fn tour(
 
     loop {
         jc.check_cancel()?;
-        if !browser.is_alive() {
+        if !browser.is_alive() || !browser.has_pages().await {
             jc.update(|j| j.summary = Some("브라우저 창이 닫혀 가이드를 끝냈습니다".into()));
             return Err(JobError::Cancelled);
         }

@@ -118,6 +118,105 @@ fn proxy_args() -> Vec<String> {
     vec!["--no-proxy-server".into()]
 }
 
+#[cfg(windows)]
+mod foreground {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
+        ShowWindow,
+    };
+    use windows_sys::core::BOOL;
+
+    struct Search {
+        pid: u32,
+        title: String,
+        best: HWND,
+        any: HWND,
+    }
+
+    fn text(h: HWND, class: bool) -> String {
+        let mut buf = [0u16; 512];
+        let n = unsafe {
+            if class {
+                GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32)
+            } else {
+                GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32)
+            }
+        };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(l as *mut Search) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        if pid != s.pid
+            || unsafe { IsWindowVisible(h) } == 0
+            || !unsafe { GetWindow(h, GW_OWNER) }.is_null()
+            || text(h, true) != "Chrome_WidgetWin_1"
+        {
+            return 1;
+        }
+        let title = text(h, false);
+        if title.is_empty() {
+            return 1;
+        }
+        if s.any.is_null() {
+            s.any = h;
+        }
+        if !s.title.is_empty() && title.starts_with(&s.title) {
+            s.best = h;
+            return 0;
+        }
+        1
+    }
+
+    /// Bring the browser's window showing `title` (else any of its windows)
+    /// to the foreground.
+    pub fn raise(pid: u32, title: &str) {
+        let mut s = Search {
+            pid,
+            title: title.to_string(),
+            best: std::ptr::null_mut(),
+            any: std::ptr::null_mut(),
+        };
+        unsafe { EnumWindows(Some(each), &mut s as *mut Search as LPARAM) };
+        let h = if s.best.is_null() { s.any } else { s.best };
+        if h.is_null() {
+            return;
+        }
+        unsafe {
+            if IsIconic(h) != 0 {
+                ShowWindow(h, SW_RESTORE);
+            }
+            if SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
+                return;
+            }
+            // Windows lets the process that sent the last input take the
+            // foreground: a mouse move by zero counts as input.
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            SetForegroundWindow(h);
+        }
+    }
+}
+
 fn read_port_file(profile: &Path) -> Option<String> {
     let text = std::fs::read_to_string(profile.join("DevToolsActivePort")).ok()?;
     let mut lines = text.lines();
@@ -242,7 +341,9 @@ impl Browser {
         // A browser left running on this profile (Edwin restarted): reuse it.
         if let Some(ws) = read_port_file(profile) {
             if let Ok(cdp) = Cdp::connect(&ws).await {
-                return Ok(Self::new(None, cdp, executable));
+                let mut b = Self::new(None, cdp, executable);
+                b.remove_leftover_guides().await;
+                return Ok(b);
             }
             let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
         }
@@ -309,6 +410,38 @@ impl Browser {
         self.last_reported = None;
     }
 
+    /// Guide overlays an earlier Edwin left on its pages when it exited
+    /// mid-tour: nothing updates them any more.
+    async fn remove_leftover_guides(&mut self) {
+        if self.sync_tabs().await.is_err() {
+            return;
+        }
+        let ids: Vec<String> = self.tabs.iter().map(|t| t.tab_id.clone()).collect();
+        for id in ids {
+            let _ = self
+                .eval_main(
+                    Some(&id),
+                    "document.querySelectorAll('edwin-guide').forEach(e => e.remove())",
+                    Duration::from_secs(2),
+                )
+                .await;
+        }
+    }
+
+    /// Whether the browser still has a page open. Closing its last window
+    /// leaves the process running in the background with none.
+    pub async fn has_pages(&self) -> bool {
+        self.cdp
+            .call("Target.getTargets", json!({}), None)
+            .await
+            .map(|t| {
+                t["targetInfos"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|t| t["type"] == "page"))
+            })
+            .unwrap_or(true)
+    }
+
     /// Bring the browser window forward, e.g. for the user to log in.
     pub async fn bring_to_front(&mut self) -> Result<()> {
         self.sync_tabs().await?;
@@ -337,7 +470,32 @@ impl Browser {
             .call("Target.activateTarget", json!({"targetId": target}), None)
             .await?;
         self.front = self.active.clone();
+        // activateTarget raises the tab within the browser, but Windows keeps
+        // the window behind the app the user is in: raise it from here.
+        #[cfg(windows)]
+        if let Some(pid) = self.browser_pid().await {
+            let title = self.tab(None).map(|t| t.title.clone()).unwrap_or_default();
+            foreground::raise(pid, &title);
+        }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    async fn browser_pid(&self) -> Option<u32> {
+        if let Some(id) = self.child.as_ref().and_then(Child::id) {
+            return Some(id);
+        }
+        let info = self
+            .cdp
+            .call("SystemInfo.getProcessInfo", json!({}), None)
+            .await
+            .ok()?;
+        info["processInfo"]
+            .as_array()?
+            .iter()
+            .find(|p| p["type"] == "browser")
+            .and_then(|p| p["id"].as_u64())
+            .map(|id| id as u32)
     }
 
     /// Match our tab list to the browser's pages. Returns tabs that appeared.
