@@ -29,7 +29,7 @@ function esc(s) {
 
 const STATUS = {
   planning: "확인 중",
-  needsInput: "선택 필요",
+  needsInput: "응답 필요",
   awaitingApproval: "승인 대기",
   running: "진행 중",
   succeeded: "완료",
@@ -128,6 +128,8 @@ function jobBody(job) {
 function stepItem(job, s) {
   const key = `${job.id}/${s.id}`;
   const hasOut = s.output || s.command;
+  // Claude's progress notes between browser actions.
+  if (s.id.startsWith("note-")) return `<li class="step note">${esc(s.title)}</li>`;
   return `
     <li class="step">
       <div class="step-line">
@@ -194,6 +196,57 @@ function promptCard(job) {
         <div class="actions">
           <button class="btn primary" data-action="approve">선택한 항목 승인하고 진행</button>
           <button class="btn ghost" data-action="decline">승인하지 않음</button>
+        </div>
+      </div>`;
+  }
+  if (p.type === "apiKey") {
+    return `
+      <div class="card attention">
+        <h4>${esc(p.message)}</h4>
+        <div class="row">
+          <input type="password" id="akey-${job.id}" data-enter="save-key" placeholder="Anthropic API 키 (sk-ant-…)" />
+          <button class="btn primary" data-action="save-key">저장하고 계속</button>
+        </div>
+        <p class="hint">키는 Windows 자격 증명 관리자에 보관합니다. Claude Console(console.anthropic.com)에서 만들 수 있습니다.</p>
+        <div class="actions"><button class="btn ghost" data-action="cancel">취소</button></div>
+      </div>`;
+  }
+  if (p.type === "ask") {
+    return `
+      <div class="card attention">
+        <h4>${p.login ? "로그인이 필요합니다" : "Claude의 질문"}</h4>
+        <p class="question">${esc(p.question)}</p>
+        ${
+          p.login
+            ? `<p class="hint">Edwin 브라우저 창에서 직접 로그인한 뒤 ‘로그인했어요’를 누르세요. Edwin은 비밀번호를 입력하지 않습니다.</p>
+               <div class="actions">
+                 <button class="btn primary" data-action="answer-login">로그인했어요</button>
+                 <button class="btn" data-action="show-browser">브라우저 창 보기</button>
+               </div>`
+            : ""
+        }
+        <div class="row">
+          <input type="text" id="answer-${job.id}" data-enter="answer" placeholder="${p.login ? "다른 답변 (선택)" : "답변"}" />
+          <button class="btn ${p.login ? "" : "primary"}" data-action="answer">답하기</button>
+        </div>
+      </div>`;
+  }
+  if (p.type === "confirmAction") {
+    return `
+      <div class="card attention">
+        <h4>${esc(p.message)}</h4>
+        <p class="confirm-action">${esc(p.action)}</p>
+        ${p.url ? `<p class="sub">${esc(p.url)}</p>` : ""}
+        ${
+          p.site
+            ? `<label class="option"><input type="checkbox" id="allow-${job.id}" />
+                 <span>${esc(p.site)}에서는 이번 작업 동안 다시 묻지 않기</span></label>`
+            : ""
+        }
+        <div class="actions">
+          <button class="btn primary" data-action="confirm-yes">실행</button>
+          <button class="btn ghost" data-action="confirm-no">거절</button>
+          <button class="btn" data-action="show-browser">브라우저에서 보기</button>
         </div>
       </div>`;
   }
@@ -275,6 +328,15 @@ function resultSection(job) {
       <table><thead><tr><th>도구</th><th>필요</th><th>설치됨</th><th>상태</th><th>근거</th></tr></thead><tbody>${rows}</tbody></table>
       ${r.notes.length ? `<ul class="hint">${r.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
       ${build}`;
+  }
+  if (r.type === "browser") {
+    const u = r.usage;
+    const total = u.input + u.cacheRead + u.cacheWrite;
+    return `
+      ${r.answer ? `<h4 style="margin:12px 0 6px">결과</h4><div class="answer">${esc(r.answer)}</div>` : ""}
+      <p class="muted">요청 ${r.turns}회 · 브라우저 동작 ${r.actions}회${r.sites.length ? ` · 방문: ${r.sites.map(esc).join(", ")}` : ""}
+        · 토큰 입력 ${total.toLocaleString()} (캐시 ${u.cacheRead.toLocaleString()}) / 출력 ${u.output.toLocaleString()}</p>
+      ${r.finalUrl ? `<button class="link" data-action="show-browser">브라우저 창 보기</button>` : ""}`;
   }
   if (r.type === "actionsFailures") {
     const range = `${fmtTime(r.since)} ~ ${r.until ? fmtTime(r.until) : "지금"}`;
@@ -369,6 +431,33 @@ jobsEl.addEventListener("click", async (e) => {
     case "retry":
       await respond(id, { type: "retry" });
       break;
+    case "save-key": {
+      const key = jobEl.querySelector(`#akey-${CSS.escape(id)}`).value.trim();
+      if (!key) return toast("API 키를 입력하세요");
+      await call("set_anthropic_key", { key });
+      await respond(id, { type: "retry" });
+      break;
+    }
+    case "answer": {
+      const text = jobEl.querySelector(`#answer-${CSS.escape(id)}`).value.trim();
+      if (!text) return toast("답변을 입력하세요");
+      await respond(id, { type: "answer", text });
+      break;
+    }
+    case "answer-login":
+      await respond(id, { type: "answer", text: "로그인했습니다. 계속하세요." });
+      break;
+    case "confirm-yes": {
+      const allow = jobEl.querySelector(`#allow-${CSS.escape(id)}`)?.checked ?? false;
+      await respond(id, { type: "confirmAction", approved: true, allowSite: allow });
+      break;
+    }
+    case "confirm-no":
+      await respond(id, { type: "confirmAction", approved: false, allowSite: false });
+      break;
+    case "show-browser":
+      await openBrowser();
+      break;
     case "open-url":
       await call("open_url", { url: t.dataset.url });
       break;
@@ -377,6 +466,20 @@ jobsEl.addEventListener("click", async (e) => {
       break;
   }
 });
+
+// Enter in a prompt's input presses its button.
+jobsEl.addEventListener("keydown", (e) => {
+  const action = e.target.dataset?.enter;
+  if (e.key === "Enter" && !e.isComposing && action) {
+    e.preventDefault();
+    e.target.closest(".card").querySelector(`[data-action="${action}"]`)?.click();
+  }
+});
+
+async function openBrowser() {
+  const r = await call("open_browser");
+  if (r === "busy") toast("웹 작업이 브라우저를 사용하는 중입니다. 작업 표시줄에서 브라우저 창을 여세요.");
+}
 
 // Remember which output panes are open across re-renders.
 jobsEl.addEventListener(
@@ -455,11 +558,20 @@ async function showSettings() {
   $("#scan-roots").value = v.settings.scanRoots.join("\n");
   $("#gh-api").value = v.settings.githubApi;
   $("#use-claude").checked = v.settings.useClaude;
+  const b = v.settings.browser || "auto";
+  const preset = ["auto", "edge", "chrome"].includes(b);
+  $("#browser-choice").value = preset ? b : "custom";
+  $("#browser-path").value = preset ? "" : b;
+  $("#browser-path").hidden = preset;
+  $("#browser-state").textContent = v.browserPath
+    ? `사용할 브라우저: ${v.browserPath}`
+    : "브라우저를 찾지 못했습니다. Edge나 Chrome을 설치하거나 경로를 직접 지정하세요.";
+  $("#browser-profile").textContent = v.browserProfile;
   $("#anthropic-state").textContent = v.anthropicKeyStored
     ? "API 키가 저장되어 있습니다."
     : v.anthropicKeyFromEnv
       ? "환경 변수 ANTHROPIC_API_KEY를 사용합니다."
-      : "API 키가 없어 내장 규칙으로 해석합니다.";
+      : "API 키가 없어 내장 규칙으로 해석합니다. 웹 작업에는 키가 필요합니다.";
   $("#version").textContent = `v${v.version}`;
   $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
   refreshGitHub();
@@ -491,6 +603,7 @@ $("#settings-save").addEventListener("click", async () => {
     scanRoots: $("#scan-roots").value.split("\n").map((s) => s.trim()).filter(Boolean),
     githubApi: $("#gh-api").value.trim() || "https://api.github.com",
     useClaude: $("#use-claude").checked,
+    browser: $("#browser-choice").value === "custom" ? $("#browser-path").value.trim() || "auto" : $("#browser-choice").value,
   };
   try {
     await invoke("save_settings", { settings });
@@ -519,6 +632,10 @@ $("#anthropic-clear").addEventListener("click", async () => {
   await call("set_anthropic_key", { key: null });
   showSettings();
 });
+$("#browser-choice").addEventListener("change", () => {
+  $("#browser-path").hidden = $("#browser-choice").value !== "custom";
+});
+$("#open-browser").addEventListener("click", openBrowser);
 $("#quit").addEventListener("click", () => invoke("quit"));
 document.querySelector(".about").addEventListener("click", (e) => {
   const a = e.target.closest("[data-url]");

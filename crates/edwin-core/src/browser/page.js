@@ -1,0 +1,383 @@
+// Edwin page helpers. Evaluated in an isolated world: page scripts cannot see
+// or replace these functions, but share the DOM. Refs live until the document
+// is replaced (navigation creates a new world).
+(() => {
+  if (globalThis.__edwin) return;
+  const LIMIT = 50000;
+  const refs = new Map(); // "ref_N" -> WeakRef(Element)
+  const ids = new WeakMap(); // Element -> "ref_N"
+  let counter = Number(globalThis.__edwinSeed) || 0;
+
+  const refOf = (el) => {
+    let r = ids.get(el);
+    if (!r) {
+      r = `ref_${++counter}`;
+      ids.set(el, r);
+      refs.set(r, new WeakRef(el));
+    }
+    return r;
+  };
+  const resolve = (r) => {
+    const el = refs.get(r)?.deref();
+    return el && el.isConnected ? el : null;
+  };
+
+  const clean = (s, max = 120) => {
+    s = String(s ?? "").replace(/\s+/g, " ").trim();
+    return s.length > max ? s.slice(0, max - 1) + "…" : s;
+  };
+  const q = (s) => `"${clean(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+
+  // Position of an element relative to the top-level viewport, adding the
+  // offsets of same-origin frames it sits in.
+  const absRect = (el) => {
+    const r = el.getBoundingClientRect();
+    let x = r.left, y = r.top;
+    let win = el.ownerDocument.defaultView;
+    while (win && win !== window && win.frameElement) {
+      const fr = win.frameElement.getBoundingClientRect();
+      x += fr.left;
+      y += fr.top;
+      win = win.parent;
+    }
+    return { x, y, w: r.width, h: r.height };
+  };
+
+  const INPUT_ROLES = {
+    button: "button", submit: "button", reset: "button", image: "button",
+    checkbox: "checkbox", radio: "radio", range: "slider", search: "searchbox",
+    email: "textbox", tel: "textbox", url: "textbox", text: "textbox", password: "textbox",
+    number: "spinbutton", file: "button", date: "textbox", "datetime-local": "textbox", time: "textbox", month: "textbox", week: "textbox", color: "button",
+  };
+  const TAG_ROLES = {
+    A: "link", BUTTON: "button", SELECT: "combobox", TEXTAREA: "textbox", IMG: "img", NAV: "navigation", MAIN: "main",
+    HEADER: "banner", FOOTER: "contentinfo", ASIDE: "complementary", FORM: "form", DIALOG: "dialog", TABLE: "table",
+    UL: "list", OL: "list", LI: "listitem", P: "paragraph", LABEL: "label", SUMMARY: "button", OPTION: "option",
+    H1: "heading", H2: "heading", H3: "heading", H4: "heading", H5: "heading", H6: "heading", IFRAME: "iframe",
+    TD: "cell", TH: "columnheader", VIDEO: "video", SECTION: "region", ARTICLE: "article",
+  };
+
+  const role = (el) => {
+    const explicit = el.getAttribute("role");
+    if (explicit) return explicit.split(" ")[0];
+    if (el.tagName === "INPUT") return INPUT_ROLES[(el.type || "text").toLowerCase()] || "textbox";
+    if (el.tagName === "A" && !el.hasAttribute("href")) return "generic";
+    if (el.isContentEditable && el.getAttribute("contenteditable") !== null) return "textbox";
+    return TAG_ROLES[el.tagName] || "generic";
+  };
+
+  const INTERACTIVE_ROLES = new Set([
+    "button", "link", "checkbox", "radio", "textbox", "searchbox", "combobox", "slider", "spinbutton", "switch",
+    "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "treeitem", "listbox",
+  ]);
+  const interactive = (el) => {
+    if (el.disabled && el.tagName !== "A") return INTERACTIVE_ROLES.has(role(el)); // still listed, marked disabled
+    if (el.tagName === "INPUT" && el.type === "hidden") return false;
+    if (INTERACTIVE_ROLES.has(role(el))) return true;
+    if (el.hasAttribute("onclick")) return true;
+    const ti = el.getAttribute("tabindex");
+    return ti !== null && Number(ti) >= 0 && el.tagName !== "BODY";
+  };
+
+  const labelText = (el) => {
+    if (el.labels && el.labels.length) return [...el.labels].map((l) => l.innerText).join(" ");
+    const id = el.id && el.ownerDocument.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+    return id ? id.innerText : "";
+  };
+  const name = (el) => {
+    const aria = el.getAttribute("aria-label");
+    if (aria) return aria;
+    const by = el.getAttribute("aria-labelledby");
+    if (by) {
+      const t = by.split(/\s+/).map((i) => el.ownerDocument.getElementById(i)?.innerText || "").join(" ");
+      if (t.trim()) return t;
+    }
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      const t = (el.type || "").toLowerCase();
+      if (["button", "submit", "reset"].includes(t)) return el.value || t;
+      if (t === "image") return el.alt || el.value || "image";
+      return labelText(el) || el.placeholder || el.title || el.name || "";
+    }
+    if (tag === "IMG") return el.alt || el.title || "";
+    if (tag === "IFRAME") return el.title || el.name || "";
+    const text = el.innerText ?? el.textContent ?? "";
+    return text.trim() ? text : el.title || el.querySelector?.("img[alt]")?.alt || "";
+  };
+
+  const ownText = (el) => [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(" ");
+
+  const visible = (el, all) => {
+    const style = el.ownerDocument.defaultView.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+    const r = absRect(el);
+    if (r.w <= 0 && r.h <= 0) return false;
+    if (all) return true;
+    return r.x < innerWidth && r.y < innerHeight && r.x + r.w > 0 && r.y + r.h > 0;
+  };
+
+  const extras = (el, rl) => {
+    let s = "";
+    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+      const t = (el.type || "").toLowerCase();
+      if (t === "checkbox" || t === "radio") s += el.checked ? " checked" : " unchecked";
+      else if (t === "password") s += el.value ? ' value="••••"' : "";
+      else if (!["button", "submit", "reset", "image"].includes(t) && el.value) s += ` value=${q(el.value)}`;
+    } else if (el.tagName === "SELECT") {
+      const o = el.selectedOptions?.[0];
+      if (o) s += ` value=${q(o.text)}`;
+    } else if (rl === "textbox" && el.isContentEditable) {
+      const t = el.innerText;
+      if (t && t.trim()) s += ` value=${q(t)}`;
+    }
+    if (rl === "heading") s = ` level=${el.tagName.match(/\d/)?.[0] || el.getAttribute("aria-level") || "2"}` + s;
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") s += " disabled";
+    const exp = el.getAttribute("aria-expanded");
+    if (exp) s += exp === "true" ? " expanded" : " collapsed";
+    if (el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-current")) s += " selected";
+    if (el.tagName === "A" && el.getAttribute("href")) {
+      const href = el.getAttribute("href");
+      if (!href.startsWith("javascript:")) s += ` href=${q(href.length > 120 ? href.slice(0, 119) + "…" : href)}`;
+    }
+    return s;
+  };
+
+  const LANDMARKS = new Set(["navigation", "main", "banner", "contentinfo", "complementary", "form", "dialog", "search", "region", "table", "list", "article", "alertdialog", "tablist", "menu", "menubar", "toolbar", "grid"]);
+  const TEXTY = new Set(["paragraph", "listitem", "cell", "columnheader", "label", "generic", "article"]);
+
+  function snapshot(filter, depth, scopeRef) {
+    const all = filter === "all";
+    const onlyInteractive = filter === "interactive";
+    const maxDepth = Math.max(1, Number(depth) || 15);
+    const root = scopeRef ? resolve(scopeRef) : document.body;
+    if (!root) return { error: `Error: ${scopeRef} is stale or not found on the current page. Re-read the page to get fresh references.` };
+    const out = [];
+    let size = 0, truncated = false;
+    const emit = (line) => {
+      if (truncated) return;
+      if (size + line.length + 1 > LIMIT) { truncated = true; return; }
+      out.push(line);
+      size += line.length + 1;
+    };
+    const walk = (el, level) => {
+      if (truncated || !el || el.nodeType !== 1) return;
+      if (["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "HEAD", "META", "LINK"].includes(el.tagName.toUpperCase())) return;
+      if (el.getAttribute("aria-hidden") === "true") return;
+      const rl = role(el);
+      const isInteractive = interactive(el);
+      let include = false;
+      let label = "";
+      if (isInteractive) {
+        include = visible(el, all);
+        label = name(el);
+      } else if (!onlyInteractive) {
+        if (rl === "heading" || (rl === "img" && name(el))) {
+          include = visible(el, all);
+          label = name(el);
+        } else if (LANDMARKS.has(rl) && el !== document.body) {
+          include = visible(el, all);
+          label = el.getAttribute("aria-label") || "";
+        } else if (TEXTY.has(rl)) {
+          const t = ownText(el);
+          if (t.trim().length >= 2 && visible(el, all)) {
+            include = true;
+            label = t;
+          }
+        }
+      }
+      let next = level;
+      if (include && el !== root) {
+        if (level >= maxDepth) return;
+        emit(`${"  ".repeat(level)}${rl === "generic" ? "text" : rl} ${q(label)}${extras(el, rl)} [${refOf(el)}]`);
+        next = level + 1;
+      }
+      // Leaf-like controls: their text is already the name.
+      if (isInteractive && include && !["list", "listbox", "tablist", "menu", "dialog", "form"].includes(rl) && rl !== "generic") {
+        if (el.querySelector("input, select, textarea, button, a[href]") === null) return;
+      }
+      if (el.shadowRoot) for (const c of el.shadowRoot.children) walk(c, next);
+      if (el.tagName === "IFRAME") {
+        try {
+          const doc = el.contentDocument;
+          if (doc?.body) walk(doc.body, next);
+        } catch (_) { /* cross-origin: use coordinates */ }
+        return;
+      }
+      for (const c of el.children) walk(c, next);
+    };
+    walk(root, 0);
+    let text = out.join("\n");
+    if (!text) text = onlyInteractive ? "(No interactive elements in view. Scroll or use filter \"all\".)" : "(No content in view.)";
+    if (truncated) text += `\n(Output truncated at ${LIMIT} characters. Narrow it with a smaller depth or a ref.)`;
+    return { text };
+  }
+
+  const pointerAncestor = (el) => {
+    for (let n = el, i = 0; n && n.nodeType === 1 && i < 6; n = n.parentElement, i++) {
+      if (n.tagName === "BODY" || n.tagName === "HTML") return null;
+      if (n.ownerDocument.defaultView.getComputedStyle(n).cursor === "pointer") return n;
+    }
+    return null;
+  };
+  const describe = (el) => {
+    if (!el || el.nodeType !== 1) return null;
+    const form = el.closest("form");
+    const t = (el.type || "").toLowerCase();
+    const rl = role(el);
+    const editable = el.tagName === "TEXTAREA" || el.isContentEditable || (el.tagName === "INPUT" && !["button", "submit", "reset", "checkbox", "radio", "image", "file"].includes(t));
+    let clickable = el.closest("a[href], button, input, select, textarea, summary, label, [role=button], [role=link], [role=menuitem], [role=tab], [role=option], [role=checkbox], [role=switch], [onclick]");
+    if (!clickable && !editable) clickable = pointerAncestor(el);
+    const target = clickable || el;
+    const crl = clickable ? role(clickable) : "generic";
+    // A plain element's text is not a control's name: only its own words count.
+    const label = clickable || editable ? name(target) : ownText(el);
+    return {
+      role: crl,
+      name: clean(label, 80),
+      clickable: !!clickable,
+      tag: target.tagName,
+      type: (target.type || "").toLowerCase(),
+      href: target.tagName === "A" ? target.getAttribute("href") : null,
+      editable,
+      multiline: el.tagName === "TEXTAREA" || (el.isContentEditable && rl !== "searchbox"),
+      password: el.tagName === "INPUT" && t === "password",
+      inForm: !!form,
+      formMethod: form ? (form.getAttribute("method") || "get").toLowerCase() : null,
+      formSearch: form ? form.getAttribute("role") === "search" || !!form.querySelector("input[type=search]") : false,
+      isSubmit: (target.tagName === "BUTTON" && (target.getAttribute("type") || "submit") === "submit" && !!target.closest("form")) || (target.tagName === "INPUT" && ["submit", "image"].includes((target.type || "").toLowerCase())),
+      searchy: t === "search" || rl === "searchbox" || /search|검색|query|^q$/i.test(`${el.name || ""} ${el.id || ""} ${el.getAttribute("aria-label") || ""} ${el.placeholder || ""}`),
+    };
+  };
+
+  const elementAt = (x, y) => {
+    let doc = document, el = doc.elementFromPoint(x, y);
+    // Descend into same-origin frames.
+    while (el && el.tagName === "IFRAME") {
+      try {
+        const r = el.getBoundingClientRect();
+        const inner = el.contentDocument;
+        if (!inner) break;
+        x -= r.left;
+        y -= r.top;
+        doc = inner;
+        el = inner.elementFromPoint(x, y);
+      } catch (_) { break; }
+    }
+    return el;
+  };
+
+  // Deepest focused element, through shadow roots and same-origin frames.
+  const focused = () => {
+    let el = document.activeElement;
+    while (el) {
+      if (el.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+      else if (el.tagName === "IFRAME") {
+        try { el = el.contentDocument?.activeElement || null; } catch (_) { break; }
+      } else break;
+    }
+    return el && el.tagName !== "BODY" && el.tagName !== "HTML" ? el : null;
+  };
+
+  globalThis.__edwin = {
+    viewport: () => ({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio }),
+    snapshot,
+    // Scroll a ref into view if needed and return its center in viewport pixels.
+    point(r) {
+      const el = resolve(r);
+      if (!el) return { error: "stale" };
+      let b = absRect(el);
+      if (b.y < 0 || b.y + b.h > innerHeight || b.x < 0 || b.x + b.w > innerWidth) {
+        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        b = absRect(el);
+      }
+      return { x: b.x + b.w / 2, y: b.y + b.h / 2, desc: describe(el) };
+    },
+    describeRef: (r) => describe(resolve(r)),
+    describeAt: (x, y) => describe(elementAt(x, y)),
+    describeFocused: () => describe(focused()),
+    focusedIsPassword: () => { const f = focused(); return !!f && f.tagName === "INPUT" && (f.type || "").toLowerCase() === "password"; },
+    scrollAt(x, y, dx, dy) {
+      let el = elementAt(x, y);
+      while (el && el.nodeType === 1) {
+        const st = el.ownerDocument.defaultView.getComputedStyle(el);
+        const canY = dy && /(auto|scroll|overlay)/.test(st.overflowY) && el.scrollHeight > el.clientHeight;
+        const canX = dx && /(auto|scroll|overlay)/.test(st.overflowX) && el.scrollWidth > el.clientWidth;
+        if (canY || canX) break;
+        el = el.parentElement;
+      }
+      const target = el && el.nodeType === 1 && el.tagName !== "BODY" && el.tagName !== "HTML" ? el : document.scrollingElement;
+      target.scrollBy({ left: dx, top: dy, behavior: "instant" });
+      return { ok: true };
+    },
+    scrollTo(r) {
+      const el = resolve(r);
+      if (!el) return { error: "stale" };
+      el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+      return { ok: true };
+    },
+    formInput(r, value) {
+      const el = resolve(r);
+      if (!el) return { error: "stale" };
+      const t = (el.type || "").toLowerCase();
+      const fire = () => {
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      if (el.tagName === "INPUT" && t === "password") return { error: "password" };
+      if (el.tagName === "SELECT") {
+        const want = String(value).trim().toLowerCase();
+        const opt = [...el.options].find((o) => o.value.toLowerCase() === want) || [...el.options].find((o) => o.text.trim().toLowerCase() === want);
+        if (!opt) return { error: `No option matching ${JSON.stringify(String(value))}. Options: ${[...el.options].map((o) => JSON.stringify(o.text.trim())).join(", ")}` };
+        el.value = opt.value;
+        fire();
+        return { ok: `Selected ${JSON.stringify(opt.text.trim())}.` };
+      }
+      if (el.tagName === "INPUT" && (t === "checkbox" || t === "radio")) {
+        const want = value === true || value === "true" || value === 1 || value === "on";
+        if (el.checked !== want) el.click();
+        return { ok: `${want ? "Checked" : "Unchecked"} ${r}.` };
+      }
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+        const proto = el.tagName === "INPUT" ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+        el.focus();
+        Object.getOwnPropertyDescriptor(proto, "value").set.call(el, String(value));
+        fire();
+        return { ok: `Set ${r} to ${JSON.stringify(String(value))}.` };
+      }
+      if (el.isContentEditable) {
+        el.focus();
+        el.textContent = String(value);
+        el.dispatchEvent(new InputEvent("input", { bubbles: true }));
+        return { ok: `Set ${r} to ${JSON.stringify(String(value))}.` };
+      }
+      return { error: `${r} is not a form field.` };
+    },
+    pageText() {
+      const main = document.querySelector("main, [role=main], article");
+      let text = main ? main.innerText : "";
+      if (text.trim().length < 200) text = document.body?.innerText || "";
+      text = text.replace(/\n{3,}/g, "\n\n").trim();
+      if (text.length > LIMIT) text = text.slice(0, LIMIT) + `\n(Text truncated at ${LIMIT} characters.)`;
+      return text || "(The page has no visible text.)";
+    },
+    find(query) {
+      const words = String(query).toLowerCase().split(/\s+/).filter(Boolean);
+      const SYN = { 검색: "search", 버튼: "button", 링크: "link", 입력: "textbox", 메뉴: "menu", 로그인: "login", 확인: "ok", 닫기: "close" };
+      const terms = words.flatMap((w) => (SYN[w] ? [w, SYN[w]] : [w]));
+      const scored = [];
+      for (const el of document.querySelectorAll("body *")) {
+        if (!interactive(el) && !/^H[1-6]$/.test(el.tagName) && ownText(el).trim().length < 2) continue;
+        if (!visible(el, true)) continue;
+        const rl = role(el);
+        const hay = `${rl} ${name(el)} ${el.placeholder || ""} ${el.title || ""} ${el.getAttribute("aria-label") || ""} ${el.id || ""} ${el.name || ""}`.toLowerCase();
+        let score = 0;
+        for (const t of terms) if (hay.includes(t)) score += 1;
+        if (score && interactive(el)) score += 0.5;
+        if (score) scored.push([score, el, rl]);
+      }
+      scored.sort((a, b) => b[0] - a[0]);
+      const lines = scored.slice(0, 20).map(([, el, rl]) => `${rl === "generic" ? "text" : rl} ${q(name(el))}${extras(el, rl)} [${refOf(el)}]`);
+      return lines.length ? lines.join("\n") : `(Nothing matching ${JSON.stringify(String(query))}. Try read_page.)`;
+    },
+  };
+})();

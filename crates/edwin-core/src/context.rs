@@ -1,5 +1,6 @@
 //! Shared services for jobs: HTTP client, settings, secrets, PATH, logs.
 
+use crate::browser::BrowserManager;
 use crate::settings::{Secret, SecretStore, Settings};
 use crate::shell::{self, ShellEnv};
 use std::path::PathBuf;
@@ -13,6 +14,8 @@ pub struct Context {
     pub secrets: Arc<dyn SecretStore>,
     pub shell: ShellEnv,
     pub log_dir: PathBuf,
+    /// Edwin's own browser, shared by web tasks (one at a time).
+    pub browser: BrowserManager,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -50,7 +53,14 @@ impl Context {
             secrets,
             shell: ShellEnv::new(),
             log_dir,
+            browser: BrowserManager::new(default_browser_profile()),
         }
+    }
+
+    /// Keep the browser profile (sign-ins, cookies) in `dir`.
+    pub fn with_browser_profile(mut self, dir: PathBuf) -> Self {
+        self.browser = BrowserManager::new(dir);
+        self
     }
 
     pub fn settings(&self) -> Settings {
@@ -106,4 +116,11 @@ impl Context {
     pub fn github(&self, token: String) -> crate::github::Client {
         crate::github::Client::new(self.http.clone(), &self.settings().github_api, token)
     }
+}
+
+fn default_browser_profile() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Edwin")
+        .join("browser-profile")
 }

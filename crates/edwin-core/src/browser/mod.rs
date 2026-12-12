@@ -1,0 +1,1442 @@
+//! Executor for the Claude API browser toolset (`browser_toolset_20260801`):
+//! drives Edge or Chrome over the DevTools Protocol in a profile of Edwin's
+//! own, so the user's everyday browser is never touched.
+
+pub mod cdp;
+pub mod keys;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use base64::Engine as _;
+use cdp::Cdp;
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::process::Child;
+
+const PAGE_JS: &str = include_str!("page.js");
+/// Longest edge of images returned to Claude; coordinates are in this space.
+pub const MAX_IMAGE: f64 = 1280.0;
+const WINDOW: (u32, u32) = (1280, 900);
+
+/// Members Edwin implements. The four optional ones stay disabled.
+pub const DISABLED_MEMBERS: &[&str] = &[
+    "javascript_exec",
+    "file_upload",
+    "read_console",
+    "read_network",
+];
+const TAB_MANAGEMENT: &[&str] = &["new_tab", "list_tabs", "switch_tab", "close_tab"];
+
+// ---------------------------------------------------------------------------
+// Finding and launching the browser
+
+/// `preference`: "auto", "edge", "chrome" or a path to the executable.
+pub fn find_executable(preference: &str) -> Option<PathBuf> {
+    let pref = preference.trim();
+    if !pref.is_empty() && !["auto", "edge", "chrome"].contains(&pref) {
+        let p = PathBuf::from(pref);
+        return p.exists().then_some(p);
+    }
+    let mut edge = Vec::new();
+    let mut chrome = Vec::new();
+    if cfg!(windows) {
+        for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
+                edge.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+                chrome.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+            }
+        }
+    } else if cfg!(target_os = "macos") {
+        edge.push(PathBuf::from(
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ));
+        chrome.push(PathBuf::from(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ));
+    } else {
+        for p in [
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ] {
+            chrome.push(PathBuf::from(p));
+        }
+        edge.push(PathBuf::from("/usr/bin/microsoft-edge"));
+    }
+    // Edge ships with Windows; elsewhere Chrome is the likelier one.
+    let order: Vec<PathBuf> = match pref {
+        "edge" => edge,
+        "chrome" => chrome,
+        _ if cfg!(windows) => edge.into_iter().chain(chrome).collect(),
+        _ => chrome.into_iter().chain(edge).collect(),
+    };
+    order.into_iter().find(|p| p.exists())
+}
+
+fn read_port_file(profile: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(profile.join("DevToolsActivePort")).ok()?;
+    let mut lines = text.lines();
+    let port = lines.next()?.trim().to_string();
+    let path = lines.next()?.trim().to_string();
+    Some(format!("ws://127.0.0.1:{port}{path}"))
+}
+
+struct Tab {
+    tab_id: String,
+    target_id: String,
+    session_id: String,
+    world: Option<i64>,
+    /// Isolated worlds created so far; seeds ref numbering so refs from an
+    /// earlier page are never reused.
+    worlds: u32,
+    url: String,
+    title: String,
+}
+
+pub struct Browser {
+    child: Option<Child>,
+    cdp: Cdp,
+    tabs: Vec<Tab>,
+    active: Option<String>,
+    /// Tab last brought to the front of its window (input only reaches it).
+    front: Option<String>,
+    next_tab: u32,
+    /// Tab inventory last reported to Claude, to send `browser_state` only on change.
+    last_reported: Option<Value>,
+    pub executable: PathBuf,
+}
+
+/// What a call would do, for the approval gate and the UI.
+#[derive(Debug, Clone)]
+pub struct Preview {
+    pub consequential: bool,
+    /// Korean description: "버튼 ‘보내기’ 클릭".
+    pub what: String,
+    pub url: String,
+    pub host: String,
+}
+
+pub struct Output {
+    pub content: Vec<Value>,
+    pub is_error: bool,
+    /// One-line Korean summary for the job's step list.
+    pub summary: String,
+}
+
+impl Output {
+    fn error(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            summary: text.clone(),
+            content: vec![json!({"type": "text", "text": text})],
+            is_error: true,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Target {
+    Coordinate {
+        x: f64,
+        y: f64,
+    },
+    Ref {
+        #[serde(rename = "ref")]
+        r: String,
+    },
+}
+
+fn stale(r: &str) -> String {
+    format!(
+        "Error: {r} is stale or not found on the current page. Re-read the page to get fresh references."
+    )
+}
+
+/// Strip what `browser_state` forbids in titles and URLs.
+fn state_text(s: &str) -> String {
+    let t: String = s
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\u{2028}' && *c != '\u{2029}')
+        .collect();
+    t.chars().take(4000).collect()
+}
+
+impl Browser {
+    pub async fn launch(executable: &Path, profile: &Path) -> Result<Self> {
+        std::fs::create_dir_all(profile).ok();
+        // A browser left running on this profile (Edwin restarted): reuse it.
+        if let Some(ws) = read_port_file(profile) {
+            if let Ok(cdp) = Cdp::connect(&ws).await {
+                let mut b = Self::new(None, cdp, executable);
+                b.sync_tabs().await?;
+                return Ok(b);
+            }
+            let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
+        }
+        let mut cmd = tokio::process::Command::new(executable);
+        cmd.arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-features=Translate,msEdgeSidebarV2,CalculateNativeWinOcclusion")
+            // Keep painting and handling input while behind other windows.
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-renderer-backgrounding")
+            .arg("--disable-background-timer-throttling")
+            .arg(format!("--window-size={},{}", WINDOW.0, WINDOW.1))
+            .arg("about:blank")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("브라우저를 실행할 수 없습니다: {}", executable.display()))?;
+        let mut ws = None;
+        for _ in 0..150 {
+            if let Some(u) = read_port_file(profile) {
+                ws = Some(u);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let ws = ws.ok_or_else(|| anyhow!("브라우저가 디버깅 포트를 열지 않았습니다. 같은 프로필의 브라우저 창을 모두 닫고 다시 시도하세요."))?;
+        let cdp = Cdp::connect(&ws).await?;
+        let mut b = Self::new(Some(child), cdp, executable);
+        b.sync_tabs().await?;
+        Ok(b)
+    }
+
+    fn new(child: Option<Child>, cdp: Cdp, executable: &Path) -> Self {
+        Self {
+            child,
+            cdp,
+            tabs: vec![],
+            active: None,
+            front: None,
+            next_tab: 1,
+            last_reported: None,
+            executable: executable.to_path_buf(),
+        }
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        if self.cdp.is_closed() {
+            return false;
+        }
+        // The process Edwin started has exited.
+        !matches!(self.child.as_mut().map(|c| c.try_wait()), Some(Ok(Some(_))))
+    }
+
+    /// Forget what Claude was told about tabs: a new conversation starts.
+    pub fn reset_reporting(&mut self) {
+        self.last_reported = None;
+    }
+
+    /// Bring the browser window forward, e.g. for the user to log in.
+    pub async fn bring_to_front(&mut self) -> Result<()> {
+        self.sync_tabs().await?;
+        let tab = self.tab(None)?;
+        let target = tab.target_id.clone();
+        if let Ok(w) = self
+            .cdp
+            .call(
+                "Browser.getWindowForTarget",
+                json!({"targetId": target}),
+                None,
+            )
+            .await
+            && let Some(id) = w.get("windowId")
+        {
+            let _ = self
+                .cdp
+                .call(
+                    "Browser.setWindowBounds",
+                    json!({"windowId": id, "bounds": {"windowState": "normal"}}),
+                    None,
+                )
+                .await;
+        }
+        self.cdp
+            .call("Target.activateTarget", json!({"targetId": target}), None)
+            .await?;
+        self.front = self.active.clone();
+        Ok(())
+    }
+
+    /// Match our tab list to the browser's pages. Returns tabs that appeared.
+    async fn sync_tabs(&mut self) -> Result<Vec<String>> {
+        let targets = self.cdp.call("Target.getTargets", json!({}), None).await?;
+        let pages: Vec<&Value> = targets["targetInfos"]
+            .as_array()
+            .map(|a| a.iter().filter(|t| t["type"] == "page").collect())
+            .unwrap_or_default();
+        let first_sync = self.tabs.is_empty() && self.active.is_none();
+        self.tabs
+            .retain(|t| pages.iter().any(|p| p["targetId"] == t.target_id.as_str()));
+        let mut opened = vec![];
+        for p in &pages {
+            let target_id = p["targetId"].as_str().unwrap_or_default().to_string();
+            let (url, title) = (
+                p["url"].as_str().unwrap_or_default(),
+                p["title"].as_str().unwrap_or_default(),
+            );
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.target_id == target_id) {
+                t.url = url.into();
+                t.title = title.into();
+                continue;
+            }
+            let attached = self
+                .cdp
+                .call(
+                    "Target.attachToTarget",
+                    json!({"targetId": target_id, "flatten": true}),
+                    None,
+                )
+                .await?;
+            let session_id = attached["sessionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let tab_id = format!("tab-{}", self.next_tab);
+            self.next_tab += 1;
+            if !first_sync {
+                opened.push(tab_id.clone());
+            }
+            self.tabs.push(Tab {
+                tab_id,
+                target_id,
+                session_id,
+                world: None,
+                worlds: 0,
+                url: url.into(),
+                title: title.into(),
+            });
+        }
+        if self.tabs.is_empty() {
+            self.cdp
+                .call("Target.createTarget", json!({"url": "about:blank"}), None)
+                .await?;
+            return Box::pin(self.sync_tabs()).await;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|a| !self.tabs.iter().any(|t| &t.tab_id == a))
+        {
+            self.active = self.tabs.last().map(|t| t.tab_id.clone());
+        }
+        Ok(opened)
+    }
+
+    fn tab(&self, tab_id: Option<&str>) -> Result<&Tab> {
+        let id = tab_id
+            .map(str::to_string)
+            .or_else(|| self.active.clone())
+            .ok_or_else(|| anyhow!("No tabs are open."))?;
+        self.tabs
+            .iter()
+            .find(|t| t.tab_id == id)
+            .ok_or_else(|| anyhow!("Error: No tab with tab_id {id}. Use list_tabs."))
+    }
+
+    fn tab_index(&self, tab_id: Option<&str>) -> Result<usize> {
+        let id = self.tab(tab_id)?.tab_id.clone();
+        Ok(self.tabs.iter().position(|t| t.tab_id == id).unwrap())
+    }
+
+    /// Show the tab in its window: background tabs neither paint nor take input.
+    async fn bring(&mut self, tab_id: Option<&str>) -> Result<()> {
+        let tab = self.tab(tab_id)?;
+        if self.front.as_deref() == Some(tab.tab_id.as_str()) {
+            return Ok(());
+        }
+        let (id, target) = (tab.tab_id.clone(), tab.target_id.clone());
+        // A minimized window is hidden: input and screenshots would not work.
+        if let Ok(w) = self
+            .cdp
+            .call(
+                "Browser.getWindowForTarget",
+                json!({"targetId": target}),
+                None,
+            )
+            .await
+            && w["bounds"]["windowState"] == "minimized"
+        {
+            let _ = self
+                .cdp
+                .call(
+                    "Browser.setWindowBounds",
+                    json!({"windowId": w["windowId"], "bounds": {"windowState": "normal"}}),
+                    None,
+                )
+                .await;
+        }
+        self.cdp
+            .call("Target.activateTarget", json!({"targetId": target}), None)
+            .await?;
+        self.front = Some(id);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        Ok(())
+    }
+
+    async fn session(&self, tab_id: Option<&str>) -> Result<String> {
+        Ok(self.tab(tab_id)?.session_id.clone())
+    }
+
+    /// Evaluate in the page's main world (only for readyState and navigation).
+    async fn eval_main(
+        &self,
+        tab_id: Option<&str>,
+        expr: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let s = self.session(tab_id).await?;
+        let r = self
+            .cdp
+            .call_timeout(
+                "Runtime.evaluate",
+                json!({"expression": expr, "returnByValue": true}),
+                Some(&s),
+                timeout,
+            )
+            .await?;
+        Ok(r["result"]["value"].clone())
+    }
+
+    /// Evaluate in Edwin's isolated world, creating it (and loading the
+    /// helpers) when the page has been replaced.
+    async fn js(&mut self, tab_id: Option<&str>, expr: &str) -> Result<Value> {
+        let idx = self.tab_index(tab_id)?;
+        let session = self.tabs[idx].session_id.clone();
+        for attempt in 0..2 {
+            let ctx = match self.tabs[idx].world {
+                Some(c) if attempt == 0 => c,
+                _ => {
+                    let tree = self
+                        .cdp
+                        .call("Page.getFrameTree", json!({}), Some(&session))
+                        .await?;
+                    let frame = tree["frameTree"]["frame"]["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let w = self
+                        .cdp
+                        .call(
+                            "Page.createIsolatedWorld",
+                            json!({"frameId": frame, "worldName": "edwin"}),
+                            Some(&session),
+                        )
+                        .await?;
+                    let c = w["executionContextId"]
+                        .as_i64()
+                        .ok_or_else(|| anyhow!("isolated world"))?;
+                    let seed = self.tabs[idx].worlds * 10_000;
+                    self.tabs[idx].worlds += 1;
+                    self.cdp
+                        .call("Runtime.evaluate", json!({"expression": format!("globalThis.__edwinSeed={seed};{PAGE_JS}"), "contextId": c}), Some(&session))
+                        .await?;
+                    self.tabs[idx].world = Some(c);
+                    c
+                }
+            };
+            let r = self
+                .cdp
+                .call(
+                    "Runtime.evaluate",
+                    json!({"expression": expr, "contextId": ctx, "returnByValue": true, "awaitPromise": true}),
+                    Some(&session),
+                )
+                .await;
+            match r {
+                Ok(v) if v.get("exceptionDetails").is_none() => {
+                    return Ok(v["result"]["value"].clone());
+                }
+                Ok(v) => {
+                    let msg = v["exceptionDetails"]["exception"]["description"]
+                        .as_str()
+                        .or(v["exceptionDetails"]["text"].as_str())
+                        .unwrap_or("script error")
+                        .to_string();
+                    // Helpers missing: the document changed under the old world.
+                    if attempt == 0 && msg.contains("__edwin") {
+                        self.tabs[idx].world = None;
+                        continue;
+                    }
+                    bail!("{msg}");
+                }
+                Err(e) if attempt == 0 => {
+                    let _ = e;
+                    self.tabs[idx].world = None;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        bail!("page script failed")
+    }
+
+    /// CSS-pixel viewport and the factor from CSS pixels to image pixels.
+    async fn metrics(&mut self, tab_id: Option<&str>) -> Result<(f64, f64, f64, f64)> {
+        let v = self.js(tab_id, "__edwin.viewport()").await?;
+        let (w, h, dpr) = (
+            v["w"].as_f64().unwrap_or(1280.0),
+            v["h"].as_f64().unwrap_or(800.0),
+            v["dpr"].as_f64().unwrap_or(1.0),
+        );
+        let scale = (MAX_IMAGE / w.max(h)).min(1.0);
+        Ok((w, h, dpr, scale))
+    }
+
+    /// Wait for a navigation the last action may have started.
+    async fn settle(&self, tab_id: Option<&str>, max: Duration) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let deadline = tokio::time::Instant::now() + max;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(v) = self
+                .eval_main(tab_id, "document.readyState", Duration::from_secs(2))
+                .await
+                && v == "complete"
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn mouse(
+        &self,
+        tab_id: Option<&str>,
+        kind: &str,
+        (x, y): (f64, f64),
+        button: &str,
+        clicks: i64,
+        modifiers: i64,
+    ) -> Result<()> {
+        let s = self.session(tab_id).await?;
+        let buttons = match (kind, button) {
+            ("mousePressed", "left") => 1,
+            ("mousePressed", "right") => 2,
+            ("mousePressed", "middle") => 4,
+            _ => 0,
+        };
+        self.cdp
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({"type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": clicks, "modifiers": modifiers}),
+                Some(&s),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Resolve a target to CSS-pixel coordinates (scrolling a ref into view).
+    async fn point(&mut self, tab_id: Option<&str>, target: &Target) -> Result<(f64, f64), String> {
+        match target {
+            Target::Coordinate { x, y } => {
+                let (_, _, _, scale) = self
+                    .metrics(tab_id)
+                    .await
+                    .map_err(|e| format!("Error: {e}"))?;
+                Ok((x / scale, y / scale))
+            }
+            Target::Ref { r } => {
+                let v = self
+                    .js(tab_id, &format!("__edwin.point({})", json!(r)))
+                    .await
+                    .map_err(|e| format!("Error: {e}"))?;
+                if v.get("error").is_some() {
+                    return Err(stale(r));
+                }
+                Ok((
+                    v["x"].as_f64().unwrap_or(0.0),
+                    v["y"].as_f64().unwrap_or(0.0),
+                ))
+            }
+        }
+    }
+
+    async fn capture(&mut self, tab_id: Option<&str>, region: Option<[f64; 4]>) -> Result<String> {
+        self.bring(tab_id).await?;
+        let session = self.session(tab_id).await?;
+        let (w, h, _dpr, scale) = self.metrics(tab_id).await?;
+        let mut params = json!({"format": "png", "captureBeyondViewport": false});
+        let (out_w, out_h) = match region {
+            None => ((w * scale).round(), (h * scale).round()),
+            Some([x0, y0, x1, y1]) => {
+                let (cx0, cy0) = (x0.min(x1) / scale, y0.min(y1) / scale);
+                let (cw, ch) = (
+                    ((x1 - x0).abs() / scale).max(1.0),
+                    ((y1 - y0).abs() / scale).max(1.0),
+                );
+                params["clip"] = json!({"x": cx0, "y": cy0, "width": cw, "height": ch, "scale": 1});
+                // Upscale the crop to fill the image budget, at most 4x.
+                let f = (MAX_IMAGE / cw.max(ch)).min(4.0);
+                ((cw * f).round(), (ch * f).round())
+            }
+        };
+        let shot = self
+            .cdp
+            .call("Page.captureScreenshot", params, Some(&session))
+            .await?;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(shot["data"].as_str().unwrap_or_default())?;
+        let img = image::load_from_memory(&data)?;
+        let (tw, th) = (out_w.max(1.0) as u32, out_h.max(1.0) as u32);
+        let img = if img.width() != tw || img.height() != th {
+            img.resize_exact(tw, th, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(png))
+    }
+
+    /// The full tab inventory as a `browser_state` block.
+    fn state_block(&self, changes: Vec<Value>) -> Value {
+        let tabs: Vec<Value> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let mut v = json!({"tab_id": t.tab_id, "title": state_text(&t.title), "url": state_text(&t.url)});
+                if self.active.as_deref() == Some(t.tab_id.as_str()) {
+                    v["active"] = json!(true);
+                }
+                v
+            })
+            .collect();
+        let mut b = json!({"type": "browser_state", "tabs": tabs});
+        if !changes.is_empty() {
+            b["state_changes"] = json!(changes);
+        }
+        b
+    }
+
+    /// Evaluate in Edwin's isolated world. Development aid (browser_probe).
+    pub async fn eval_isolated(&mut self, expr: &str) -> Result<Value> {
+        self.js(None, expr).await
+    }
+
+    pub fn current_url(&self) -> String {
+        self.tab(None).map(|t| t.url.clone()).unwrap_or_default()
+    }
+
+    // -----------------------------------------------------------------------
+    // Approval
+
+    pub async fn preview(&mut self, name: &str, input: &Value) -> Preview {
+        let tab_id = input.get("tab_id").and_then(Value::as_str);
+        let _ = self.sync_tabs().await;
+        let url = self.tab(tab_id).map(|t| t.url.clone()).unwrap_or_default();
+        let host = reqwest::Url::parse(&url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        let mut p = Preview {
+            consequential: false,
+            what: describe_call(name, input),
+            url,
+            host,
+        };
+        match name {
+            "left_click" | "double_click" | "triple_click" => {
+                let desc = match serde_json::from_value::<Target>(input["target"].clone()) {
+                    Ok(Target::Ref { r }) => self
+                        .js(tab_id, &format!("__edwin.describeRef({})", json!(r)))
+                        .await
+                        .ok(),
+                    Ok(Target::Coordinate { x, y }) => match self.metrics(tab_id).await {
+                        Ok((.., s)) => self
+                            .js(tab_id, &format!("__edwin.describeAt({}, {})", x / s, y / s))
+                            .await
+                            .ok(),
+                        Err(_) => None,
+                    },
+                    Err(_) => None,
+                };
+                if let Some(d) = desc.filter(|d| !d.is_null()) {
+                    p.what = format!(
+                        "{} ‘{}’ 클릭",
+                        role_ko(d["role"].as_str().unwrap_or("")),
+                        d["name"].as_str().unwrap_or("")
+                    );
+                    p.consequential = click_is_consequential(&d);
+                }
+            }
+            "key" => {
+                if let Ok(seq) = keys::parse_sequence(input["text"].as_str().unwrap_or_default())
+                    && keys::presses_enter(&seq)
+                    && let Ok(d) = self.js(tab_id, "__edwin.describeFocused()").await
+                    && !d.is_null()
+                {
+                    p.what = format!(
+                        "‘{}’에서 {} 키",
+                        d["name"].as_str().unwrap_or("입력란"),
+                        input["text"].as_str().unwrap_or("Enter")
+                    );
+                    p.consequential = enter_is_consequential(&d);
+                }
+            }
+            _ => {}
+        }
+        p
+    }
+
+    // -----------------------------------------------------------------------
+    // Execution
+
+    pub async fn execute(&mut self, name: &str, input: &Value) -> Output {
+        if DISABLED_MEMBERS.contains(&name) {
+            return Output::error(format!("Error: {name} is not enabled in this environment."));
+        }
+        if let Err(e) = self.sync_tabs().await {
+            return Output::error(format!("Error: {e}"));
+        }
+        let tab_id = input
+            .get("tab_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(t) = &tab_id
+            && !self.tabs.iter().any(|x| &x.tab_id == t)
+        {
+            return Output::error(format!("Error: No tab with tab_id {t}. Use list_tabs."));
+        }
+        let result = self.run(name, input, tab_id.as_deref()).await;
+        match result {
+            Err(e) => {
+                let msg = e.to_string();
+                Output::error(if msg.starts_with("Error:") {
+                    msg
+                } else {
+                    format!("Error: {msg}")
+                })
+            }
+            Ok(Step::Tabs(changes)) => {
+                let _ = self.sync_tabs().await;
+                let block = self.state_block(changes);
+                self.last_reported = Some(block["tabs"].clone());
+                Output {
+                    summary: describe_call(name, input),
+                    content: vec![block],
+                    is_error: false,
+                }
+            }
+            Ok(Step::Done { text, image }) => {
+                let opened = self.sync_tabs().await.unwrap_or_default();
+                // The browser shows a tab the page opened: follow it.
+                if let Some(last) = opened.last() {
+                    self.active = Some(last.clone());
+                    self.front = Some(last.clone());
+                }
+                let mut content = vec![];
+                if let Some(t) = &text {
+                    content.push(json!({"type": "text", "text": t}));
+                }
+                if let Some(img) = image {
+                    content.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img}}));
+                }
+                let changes: Vec<Value> = opened
+                    .iter()
+                    .map(|t| json!({"type": "tab_opened", "tab_id": t}))
+                    .collect();
+                let block = self.state_block(changes.clone());
+                if !changes.is_empty() || self.last_reported.as_ref() != Some(&block["tabs"]) {
+                    self.last_reported = Some(block["tabs"].clone());
+                    content.push(block);
+                }
+                let summary: String = text
+                    .as_deref()
+                    .map(|t| t.lines().next().unwrap_or("").chars().take(120).collect())
+                    .unwrap_or_default();
+                Output {
+                    summary: format!("{} — {summary}", describe_call(name, input)),
+                    content,
+                    is_error: false,
+                }
+            }
+        }
+    }
+
+    async fn run(&mut self, name: &str, input: &Value, tab_id: Option<&str>) -> Result<Step> {
+        let s = |k: &str| {
+            input
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let target = || {
+            serde_json::from_value::<Target>(input["target"].clone())
+                .map_err(|_| anyhow!("Error: target must be a coordinate or ref target."))
+        };
+        let done = |t: String| {
+            Ok(Step::Done {
+                text: Some(t),
+                image: None,
+            })
+        };
+        if !is_tab_management(name) && name != "wait" {
+            self.bring(tab_id).await?;
+        }
+        match name {
+            "navigate" => self.navigate(tab_id, &s("url")).await,
+            "screenshot" => {
+                let img = self.capture(tab_id, None).await?;
+                Ok(Step::Done {
+                    text: None,
+                    image: Some(img),
+                })
+            }
+            "zoom" => {
+                let r: Vec<f64> = serde_json::from_value(input["region"].clone())
+                    .map_err(|_| anyhow!("Error: region must be [x0, y0, x1, y1]."))?;
+                let region: [f64; 4] = r
+                    .try_into()
+                    .map_err(|_| anyhow!("Error: region must be [x0, y0, x1, y1]."))?;
+                let img = self.capture(tab_id, Some(region)).await?;
+                Ok(Step::Done {
+                    text: None,
+                    image: Some(img),
+                })
+            }
+            "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
+                let t = target()?;
+                let (x, y) = self.point(tab_id, &t).await.map_err(|e| anyhow!(e))?;
+                let mods = match input.get("modifiers").and_then(Value::as_str) {
+                    Some(m) => keys::parse_modifiers(m).map_err(|e| anyhow!("Error: {e}"))?,
+                    None => 0,
+                };
+                let (button, clicks) = match name {
+                    "right_click" => ("right", 1),
+                    "middle_click" => ("middle", 1),
+                    "double_click" => ("left", 2),
+                    "triple_click" => ("left", 3),
+                    _ => ("left", 1),
+                };
+                self.mouse(tab_id, "mouseMoved", (x, y), "none", 0, mods)
+                    .await?;
+                for n in 1..=clicks {
+                    self.mouse(tab_id, "mousePressed", (x, y), button, n, mods)
+                        .await?;
+                    self.mouse(tab_id, "mouseReleased", (x, y), button, n, mods)
+                        .await?;
+                }
+                self.settle(tab_id, Duration::from_secs(10)).await;
+                done(match &t {
+                    Target::Ref { r } => format!("Clicked element {r}."),
+                    Target::Coordinate { .. } => format!(
+                        "Clicked at ({}, {}).",
+                        input["target"]["x"], input["target"]["y"]
+                    ),
+                })
+            }
+            "hover" | "mouse_move" | "left_mouse_down" | "left_mouse_up" => {
+                let t = target()?;
+                let (x, y) = self.point(tab_id, &t).await.map_err(|e| anyhow!(e))?;
+                match name {
+                    "left_mouse_down" => {
+                        self.mouse(tab_id, "mousePressed", (x, y), "left", 1, 0)
+                            .await?
+                    }
+                    "left_mouse_up" => {
+                        self.mouse(tab_id, "mouseReleased", (x, y), "left", 1, 0)
+                            .await?
+                    }
+                    _ => {
+                        self.mouse(tab_id, "mouseMoved", (x, y), "none", 0, 0)
+                            .await?
+                    }
+                }
+                done(format!("{} done.", name))
+            }
+            "left_click_drag" => {
+                let from: Target = serde_json::from_value(input["from"].clone())
+                    .map_err(|_| anyhow!("Error: from must be a coordinate target."))?;
+                let to = target()?;
+                let (x0, y0) = self.point(tab_id, &from).await.map_err(|e| anyhow!(e))?;
+                let (x1, y1) = self.point(tab_id, &to).await.map_err(|e| anyhow!(e))?;
+                self.mouse(tab_id, "mouseMoved", (x0, y0), "none", 0, 0)
+                    .await?;
+                self.mouse(tab_id, "mousePressed", (x0, y0), "left", 1, 0)
+                    .await?;
+                for i in 1..=8 {
+                    let f = i as f64 / 8.0;
+                    let s = self.session(tab_id).await?;
+                    self.cdp
+                        .call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x0 + (x1 - x0) * f, "y": y0 + (y1 - y0) * f, "button": "left", "buttons": 1}), Some(&s))
+                        .await?;
+                }
+                self.mouse(tab_id, "mouseReleased", (x1, y1), "left", 1, 0)
+                    .await?;
+                done("Dragged.".into())
+            }
+            "scroll" => {
+                let t = target()?;
+                let (x, y) = self.point(tab_id, &t).await.map_err(|e| anyhow!(e))?;
+                let amount = input
+                    .get("scroll_amount")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(3.0)
+                    .clamp(1.0, 10.0);
+                let dir = s("scroll_direction");
+                let (dx, dy) = match dir.as_str() {
+                    "up" => (0.0, -amount * 100.0),
+                    "down" => (0.0, amount * 100.0),
+                    "left" => (-amount * 100.0, 0.0),
+                    "right" => (amount * 100.0, 0.0),
+                    _ => bail!("Error: scroll_direction must be up, down, left or right."),
+                };
+                let sess = self.session(tab_id).await?;
+                let wheel = self
+                    .cdp
+                    .call_timeout(
+                        "Input.dispatchMouseEvent",
+                        json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy}),
+                        Some(&sess),
+                        Duration::from_secs(4),
+                    )
+                    .await;
+                // The renderer may not ack wheel events (window hidden): scroll from script.
+                if wheel.is_err() {
+                    self.js(tab_id, &format!("__edwin.scrollAt({x}, {y}, {dx}, {dy})"))
+                        .await?;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                done(format!("Scrolled {dir} by {amount}."))
+            }
+            "scroll_to" => {
+                let Target::Ref { r } = target()? else {
+                    bail!("Error: scroll_to needs a ref target.")
+                };
+                let v = self
+                    .js(tab_id, &format!("__edwin.scrollTo({})", json!(r)))
+                    .await?;
+                if v.get("error").is_some() {
+                    bail!(stale(&r));
+                }
+                done(format!("Scrolled {r} into view."))
+            }
+            "type" => {
+                if self.js(tab_id, "__edwin.focusedIsPassword()").await? == json!(true) {
+                    bail!(
+                        "Error: Typing into password fields is not allowed. Ask the user to log in themselves with ask_user."
+                    );
+                }
+                let text = s("text");
+                let sess = self.session(tab_id).await?;
+                self.cdp
+                    .call("Input.insertText", json!({"text": text}), Some(&sess))
+                    .await?;
+                done(format!("Typed {} characters.", text.chars().count()))
+            }
+            "key" => {
+                let text = s("text");
+                let seq = keys::parse_sequence(&text).map_err(|e| anyhow!("Error: {e}"))?;
+                let repeat = input
+                    .get("repeat")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 100);
+                let sess = self.session(tab_id).await?;
+                for _ in 0..repeat {
+                    for c in &seq {
+                        let (down, up) = keys::events(c);
+                        self.cdp
+                            .call("Input.dispatchKeyEvent", down, Some(&sess))
+                            .await?;
+                        self.cdp
+                            .call("Input.dispatchKeyEvent", up, Some(&sess))
+                            .await?;
+                    }
+                }
+                if keys::presses_enter(&seq) {
+                    self.settle(tab_id, Duration::from_secs(10)).await;
+                }
+                done(format!(
+                    "Pressed {text}{}.",
+                    if repeat > 1 {
+                        format!(" {repeat} times")
+                    } else {
+                        String::new()
+                    }
+                ))
+            }
+            "hold_key" => {
+                let seq = keys::parse_sequence(&s("text")).map_err(|e| anyhow!("Error: {e}"))?;
+                let secs = input
+                    .get("duration")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 30.0);
+                let sess = self.session(tab_id).await?;
+                let evs: Vec<_> = seq.iter().map(keys::events).collect();
+                for (down, _) in &evs {
+                    self.cdp
+                        .call("Input.dispatchKeyEvent", down.clone(), Some(&sess))
+                        .await?;
+                }
+                tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                for (_, up) in evs.iter().rev() {
+                    self.cdp
+                        .call("Input.dispatchKeyEvent", up.clone(), Some(&sess))
+                        .await?;
+                }
+                done(format!("Held {} for {secs} seconds.", s("text")))
+            }
+            "wait" => {
+                let secs = input
+                    .get("duration")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 30.0);
+                tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                done(format!("Waited {secs} seconds."))
+            }
+            "read_page" => {
+                let filter = input.get("filter").cloned().unwrap_or(Value::Null);
+                let depth = input.get("depth").cloned().unwrap_or(Value::Null);
+                let r = input.get("ref").cloned().unwrap_or(Value::Null);
+                let v = self
+                    .js(tab_id, &format!("__edwin.snapshot({filter}, {depth}, {r})"))
+                    .await?;
+                if let Some(e) = v["error"].as_str() {
+                    bail!("{e}");
+                }
+                done(v["text"].as_str().unwrap_or_default().to_string())
+            }
+            "find" => {
+                let v = self
+                    .js(tab_id, &format!("__edwin.find({})", json!(s("query"))))
+                    .await?;
+                done(v.as_str().unwrap_or_default().to_string())
+            }
+            "get_page_text" => {
+                let v = self.js(tab_id, "__edwin.pageText()").await?;
+                done(v.as_str().unwrap_or_default().to_string())
+            }
+            "form_input" => {
+                let Target::Ref { r } = target()? else {
+                    bail!("Error: form_input needs a ref target.")
+                };
+                let v = self
+                    .js(
+                        tab_id,
+                        &format!("__edwin.formInput({}, {})", json!(r), input["value"]),
+                    )
+                    .await?;
+                match v["error"].as_str() {
+                    Some("stale") => bail!(stale(&r)),
+                    Some("password") => bail!(
+                        "Error: Filling password fields is not allowed. Ask the user to log in themselves with ask_user."
+                    ),
+                    Some(e) => bail!("Error: {e}"),
+                    None => done(v["ok"].as_str().unwrap_or("Done.").to_string()),
+                }
+            }
+            "new_tab" => {
+                let r = self
+                    .cdp
+                    .call("Target.createTarget", json!({"url": "about:blank"}), None)
+                    .await?;
+                let target_id = r["targetId"].as_str().unwrap_or_default().to_string();
+                self.sync_tabs().await?;
+                let id = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.target_id == target_id)
+                    .map(|t| t.tab_id.clone())
+                    .ok_or_else(|| anyhow!("new tab"))?;
+                self.active = Some(id.clone());
+                self.front = Some(id.clone());
+                Ok(Step::Tabs(vec![
+                    json!({"type": "tab_opened", "tab_id": id}),
+                ]))
+            }
+            "list_tabs" => Ok(Step::Tabs(vec![])),
+            "switch_tab" => {
+                let id = s("tab_id");
+                let target_id = self.tab(Some(&id))?.target_id.clone();
+                self.cdp
+                    .call(
+                        "Target.activateTarget",
+                        json!({"targetId": target_id}),
+                        None,
+                    )
+                    .await?;
+                self.front = Some(id.clone());
+                self.active = Some(id);
+                Ok(Step::Tabs(vec![]))
+            }
+            "close_tab" => {
+                let id = s("tab_id");
+                let target_id = self.tab(Some(&id))?.target_id.clone();
+                self.cdp
+                    .call("Target.closeTarget", json!({"targetId": target_id}), None)
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if self.active.as_deref() == Some(id.as_str()) {
+                    self.active = None;
+                }
+                if self.front.as_deref() == Some(id.as_str()) {
+                    self.front = None;
+                }
+                self.tabs.retain(|t| t.tab_id != id);
+                Ok(Step::Tabs(vec![]))
+            }
+            other => bail!("Error: Unknown browser action {other}."),
+        }
+    }
+
+    async fn navigate(&mut self, tab_id: Option<&str>, raw: &str) -> Result<Step> {
+        let session = self.session(tab_id).await?;
+        let idx = self.tab_index(tab_id)?;
+        self.tabs[idx].world = None;
+        match raw.trim() {
+            "back" | "forward" => {
+                let h = self
+                    .cdp
+                    .call("Page.getNavigationHistory", json!({}), Some(&session))
+                    .await?;
+                let cur = h["currentIndex"].as_i64().unwrap_or(0);
+                let next = if raw.trim() == "back" {
+                    cur - 1
+                } else {
+                    cur + 1
+                };
+                let entry = h["entries"]
+                    .get(next as usize)
+                    .filter(|_| next >= 0)
+                    .ok_or_else(|| anyhow!("Error: No page to go {} to.", raw.trim()))?;
+                self.cdp
+                    .call(
+                        "Page.navigateToHistoryEntry",
+                        json!({"entryId": entry["id"]}),
+                        Some(&session),
+                    )
+                    .await?;
+            }
+            "reload" => {
+                self.cdp
+                    .call("Page.reload", json!({}), Some(&session))
+                    .await?;
+            }
+            url => {
+                let with_scheme = if has_scheme(url) {
+                    url.to_string()
+                } else {
+                    format!("https://{url}")
+                };
+                let parsed = reqwest::Url::parse(&with_scheme)
+                    .map_err(|_| anyhow!("Error: Not a valid URL: {url}"))?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    bail!("Error: Navigation refused. Only http and https URLs are allowed.");
+                }
+                let r = self
+                    .cdp
+                    .call(
+                        "Page.navigate",
+                        json!({"url": parsed.as_str()}),
+                        Some(&session),
+                    )
+                    .await?;
+                if let Some(err) = r
+                    .get("errorText")
+                    .and_then(Value::as_str)
+                    .filter(|e| !e.is_empty())
+                {
+                    bail!("Error: Navigation to {} failed: {err}", parsed);
+                }
+            }
+        }
+        // Wait for the load, up to 30 seconds.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(v) = self
+                .eval_main(tab_id, "document.readyState", Duration::from_secs(3))
+                .await
+                && (v == "complete" || v == "interactive")
+            {
+                break;
+            }
+            if tokio::time::Instant::now() > deadline {
+                bail!(
+                    "Error: Navigation to {raw} timed out after 30 seconds. The page may be unavailable."
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let url = self
+            .eval_main(tab_id, "location.href", Duration::from_secs(3))
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+        Ok(Step::Done {
+            text: Some(format!(
+                "Navigated to {}",
+                url.unwrap_or_else(|| raw.to_string())
+            )),
+            image: None,
+        })
+    }
+}
+
+/// "javascript:x", "file:///x" and "https://x" have a scheme; "localhost:3000/x"
+/// and "example.com" do not.
+fn has_scheme(url: &str) -> bool {
+    static SCHEME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.\-]*:(.?)").unwrap());
+    SCHEME
+        .captures(url)
+        .is_some_and(|c| !c[1].chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+}
+
+enum Step {
+    Done {
+        text: Option<String>,
+        image: Option<String>,
+    },
+    /// Tab management: result is exactly one `browser_state` block.
+    Tabs(Vec<Value>),
+}
+
+pub fn is_tab_management(name: &str) -> bool {
+    TAB_MANAGEMENT.contains(&name)
+}
+
+// ---------------------------------------------------------------------------
+// Classifying actions
+
+static RISKY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(보내기|보냄|전송|송금|이체|제출|저장|삭제|제거|결제|구매|구입|주문|구독|가입|등록|게시|발행|올리기|업로드|확정|승인|동의|신청|예약|공유|초대|탈퇴|해지|취소\s*요청|주문\s*취소|예약\s*취소|댓글|답장|답글|\bsend\b|submit|\bsave\b|delete|remove|\bpay\b|payment|purchase|\bbuy\b|place order|checkout|subscribe|sign ?up|register|\bpost\b|publish|upload|confirm|approve|\bagree\b|accept|\bapply\b|\bbook\b|\bshare\b|invite|transfer|\bmerge\b|comment|reply|tweet|deactivate|close issue|\bcreate\b)",
+    )
+    .unwrap()
+});
+
+fn click_is_consequential(d: &Value) -> bool {
+    let name = d["name"].as_str().unwrap_or_default();
+    let role = d["role"].as_str().unwrap_or_default();
+    let href = d["href"].as_str().unwrap_or_default();
+    // Plain links only navigate.
+    if role == "link" && !href.is_empty() && !href.starts_with("javascript:") && href != "#" {
+        return false;
+    }
+    if RISKY.is_match(name) {
+        return true;
+    }
+    if d["isSubmit"] == json!(true) && d["formMethod"] == "post" && d["formSearch"] != json!(true) {
+        return true;
+    }
+    // An unlabeled button could be anything (a paper-plane "send" icon).
+    name.trim().is_empty() && role == "button"
+}
+
+fn enter_is_consequential(d: &Value) -> bool {
+    if d["editable"] != json!(true) {
+        // Enter on a focused button activates it.
+        return click_is_consequential(d);
+    }
+    let name = d["name"].as_str().unwrap_or_default();
+    if d["searchy"] == json!(true) || d["formSearch"] == json!(true) {
+        return false;
+    }
+    if d["multiline"] == json!(true) {
+        // Chat boxes send on Enter.
+        return true;
+    }
+    if d["inForm"] == json!(true) && d["formMethod"] == "post" {
+        return true;
+    }
+    Regex::new(r"(?i)(메시지|댓글|답장|답글|채팅|message|comment|reply|chat)")
+        .unwrap()
+        .is_match(name)
+}
+
+fn role_ko(role: &str) -> &'static str {
+    match role {
+        "button" => "버튼",
+        "link" => "링크",
+        "checkbox" => "체크박스",
+        "radio" => "라디오 버튼",
+        "textbox" | "searchbox" => "입력란",
+        "combobox" => "선택 상자",
+        "menuitem" => "메뉴",
+        "tab" => "탭",
+        "option" => "항목",
+        _ => "요소",
+    }
+}
+
+fn target_ko(t: &Value) -> String {
+    match t["type"].as_str() {
+        Some("ref") => t["ref"].as_str().unwrap_or("?").to_string(),
+        Some("coordinate") => format!("({}, {})", t["x"], t["y"]),
+        _ => "?".into(),
+    }
+}
+
+/// Short Korean description of a call for the step list.
+pub fn describe_call(name: &str, input: &Value) -> String {
+    let s = |k: &str| {
+        input
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    match name {
+        "navigate" => format!("이동: {}", s("url")),
+        "screenshot" => "화면 캡처".into(),
+        "zoom" => "화면 확대".into(),
+        "left_click" | "double_click" | "triple_click" => {
+            format!("클릭: {}", target_ko(&input["target"]))
+        }
+        "right_click" => format!("오른쪽 클릭: {}", target_ko(&input["target"])),
+        "middle_click" => format!("가운데 클릭: {}", target_ko(&input["target"])),
+        "hover" | "mouse_move" => "마우스 이동".into(),
+        "left_click_drag" => "끌어서 놓기".into(),
+        "left_mouse_down" | "left_mouse_up" => "마우스 버튼".into(),
+        "scroll" => format!("스크롤 {}", s("scroll_direction")),
+        "scroll_to" => format!("스크롤: {}", target_ko(&input["target"])),
+        "type" => format!("입력: “{}”", s("text").chars().take(40).collect::<String>()),
+        "key" => format!("키: {}", s("text")),
+        "hold_key" => format!("키 누르고 있기: {}", s("text")),
+        "wait" => "기다리기".into(),
+        "read_page" => "페이지 구조 읽기".into(),
+        "find" => format!("찾기: {}", s("query")),
+        "get_page_text" => "페이지 글 읽기".into(),
+        "form_input" => format!("양식 입력: {}", target_ko(&input["target"])),
+        "new_tab" => "새 탭".into(),
+        "list_tabs" => "탭 목록".into(),
+        "switch_tab" => format!("탭 전환: {}", s("tab_id")),
+        "close_tab" => format!("탭 닫기: {}", s("tab_id")),
+        other => other.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One browser for the whole app
+
+pub struct BrowserManager {
+    slot: tokio::sync::Mutex<Option<Browser>>,
+    pub profile: PathBuf,
+}
+
+impl BrowserManager {
+    pub fn new(profile: PathBuf) -> Self {
+        Self {
+            slot: tokio::sync::Mutex::new(None),
+            profile,
+        }
+    }
+
+    /// Exclusive use of the browser, launching it if needed. Jobs hold the
+    /// guard for their whole run, so browser jobs run one at a time.
+    pub async fn acquire(
+        &self,
+        preference: &str,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Browser>>> {
+        let mut guard = self.slot.lock().await;
+        Self::ensure(&mut guard, preference, &self.profile).await?;
+        Ok(guard)
+    }
+
+    pub fn try_acquire(&self) -> Option<tokio::sync::MutexGuard<'_, Option<Browser>>> {
+        self.slot.try_lock().ok()
+    }
+
+    /// Open the browser window for the user (to sign in to sites ahead of
+    /// time). Returns false when a web task is using it right now.
+    pub async fn show(&self, preference: &str) -> Result<bool> {
+        let Some(mut guard) = self.try_acquire() else {
+            return Ok(false);
+        };
+        Self::ensure(&mut guard, preference, &self.profile).await?;
+        guard.as_mut().unwrap().bring_to_front().await?;
+        Ok(true)
+    }
+
+    /// Close the browser Edwin launched, unless a web task is using it.
+    pub async fn shutdown(&self) {
+        if let Some(mut guard) = self.try_acquire() {
+            if let Some(b) = guard.as_mut() {
+                let _ = b
+                    .cdp
+                    .call_timeout("Browser.close", json!({}), None, Duration::from_secs(3))
+                    .await;
+            }
+            *guard = None;
+        }
+    }
+
+    pub async fn ensure(
+        slot: &mut Option<Browser>,
+        preference: &str,
+        profile: &Path,
+    ) -> Result<()> {
+        if slot.as_mut().is_some_and(|b| b.is_alive()) {
+            return Ok(());
+        }
+        let exe = find_executable(preference).ok_or_else(|| anyhow!("Microsoft Edge나 Google Chrome을 찾지 못했습니다. 설정에서 브라우저 경로를 지정하세요."))?;
+        *slot = Some(Browser::launch(&exe, profile).await?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_clicks() {
+        let send = json!({"role": "button", "name": "보내기", "isSubmit": false});
+        assert!(click_is_consequential(&send));
+        let link = json!({"role": "link", "name": "삭제된 글 보기", "href": "/trash"});
+        assert!(!click_is_consequential(&link));
+        let search =
+            json!({"role": "button", "name": "검색", "isSubmit": true, "formMethod": "get"});
+        assert!(!click_is_consequential(&search));
+        let post_form = json!({"role": "button", "name": "Continue", "isSubmit": true, "formMethod": "post", "formSearch": false});
+        assert!(click_is_consequential(&post_form));
+        let icon = json!({"role": "button", "name": ""});
+        assert!(click_is_consequential(&icon));
+        let next = json!({"role": "button", "name": "다음"});
+        assert!(!click_is_consequential(&next));
+        assert!(click_is_consequential(
+            &json!({"role": "button", "name": "Create issue"})
+        ));
+    }
+
+    #[test]
+    fn classifies_enter() {
+        let chat = json!({"editable": true, "multiline": true, "name": "메시지 입력"});
+        assert!(enter_is_consequential(&chat));
+        let search = json!({"editable": true, "multiline": false, "searchy": true, "inForm": true, "formMethod": "get"});
+        assert!(!enter_is_consequential(&search));
+        let login = json!({"editable": true, "multiline": false, "inForm": true, "formMethod": "post", "name": "아이디"});
+        assert!(enter_is_consequential(&login));
+        let filter = json!({"editable": true, "multiline": false, "inForm": false, "name": "필터"});
+        assert!(!enter_is_consequential(&filter));
+    }
+
+    #[test]
+    fn detects_schemes() {
+        assert!(has_scheme("javascript:alert(1)"));
+        assert!(has_scheme("file:///etc/passwd"));
+        assert!(has_scheme("https://a.com"));
+        assert!(!has_scheme("localhost:3000/x"));
+        assert!(!has_scheme("example.com/a:b"));
+        assert!(!has_scheme("127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn state_text_strips_controls() {
+        assert_eq!(state_text("a\nb\u{2028}c"), "abc");
+    }
+}

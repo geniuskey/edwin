@@ -194,6 +194,9 @@ struct SettingsView {
     anthropic_key_stored: bool,
     anthropic_key_from_env: bool,
     github_token_stored: bool,
+    /// The browser web tasks would use with the current setting.
+    browser_path: Option<String>,
+    browser_profile: String,
     version: String,
 }
 
@@ -206,6 +209,9 @@ fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsVi
         anthropic_key_stored: ctx.secrets.get(Secret::AnthropicKey).is_some(),
         anthropic_key_from_env: std::env::var("ANTHROPIC_API_KEY").is_ok_and(|k| !k.is_empty()),
         github_token_stored: ctx.secrets.get(Secret::GitHubToken).is_some(),
+        browser_path: edwin_core::browser::find_executable(&ctx.settings().browser)
+            .map(|p| p.display().to_string()),
+        browser_profile: ctx.browser.profile.display().to_string(),
         version: app.package_info().version.to_string(),
     }
 }
@@ -310,6 +316,17 @@ fn set_anthropic_key(state: tauri::State<'_, AppState>, key: Option<String>) -> 
     .map_err(|e| e.to_string())
 }
 
+/// Open Edwin's own browser window, e.g. to sign in to sites before a web task.
+#[tauri::command]
+async fn open_browser(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let ctx = state.jobs.context().clone();
+    match ctx.browser.show(&ctx.settings().browser).await {
+        Ok(true) => Ok("opened".into()),
+        Ok(false) => Ok("busy".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[tauri::command]
 fn hide_window(app: AppHandle) {
     hide_launcher(&app);
@@ -356,7 +373,17 @@ fn open_path(app: AppHandle, path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn quit(app: AppHandle) {
-    app.exit(0);
+    quit_app(&app);
+}
+
+/// Close Edwin's browser (when no web task uses it), then exit.
+fn quit_app(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let ctx = app.state::<AppState>().jobs.context().clone();
+        ctx.browser.shutdown().await;
+        app.exit(0);
+    });
 }
 
 // ---- setup ----------------------------------------------------------------
@@ -372,7 +399,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "open" => show_launcher(app),
-            "quit" => app.exit(0),
+            "quit" => quit_app(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, e| {
@@ -410,12 +437,17 @@ pub fn run() {
             let settings_path = config_dir.join("settings.json");
             let settings = Settings::load(&settings_path);
             let hotkey = settings.hotkey.clone();
-            let ctx = Arc::new(Context::new(
-                settings,
-                Some(settings_path),
-                Arc::new(KeyringStore),
-                log_dir,
-            ));
+            // Sign-ins made in Edwin's browser persist here.
+            let browser_profile = app.path().app_local_data_dir()?.join("browser-profile");
+            let ctx = Arc::new(
+                Context::new(
+                    settings,
+                    Some(settings_path),
+                    Arc::new(KeyringStore),
+                    log_dir,
+                )
+                .with_browser_profile(browser_profile),
+            );
             let jobs = JobManager::new(
                 ctx,
                 Arc::new(TauriSink {
@@ -474,6 +506,7 @@ pub fn run() {
             github_connect,
             github_disconnect,
             set_anthropic_key,
+            open_browser,
             hide_window,
             set_pinned,
             pick_folder,

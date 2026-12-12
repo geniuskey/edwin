@@ -20,6 +20,8 @@ pub enum Intent {
     ActionsFailures {
         period: Period,
     },
+    /// Do something on websites in Edwin's browser; the request is the goal.
+    WebTask,
     Unsupported,
 }
 
@@ -37,6 +39,7 @@ impl Intent {
                 "연결된 GitHub 계정의 저장소에서 {} 실패한 Actions 실행을 모읍니다",
                 period.label()
             ),
+            Self::WebTask => "Edwin 전용 브라우저에서 요청한 웹 작업을 합니다".into(),
             Self::Unsupported => "지원하지 않는 요청".into(),
         }
     }
@@ -60,6 +63,13 @@ static FAIL_WORDS: LazyLock<Regex> =
 static SETUP_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(빌드|build|셋업|세팅|setup|set\s*up|개발\s*환경|환경\s*(구성|설정|준비)|준비|설치|컴파일|compile)")
         .unwrap()
+});
+/// Websites and browser work: "사이트", "로그인해서", "example.com".
+static WEB_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(https?://|www\.|\b[a-z0-9-]+\.(com|net|org|io|dev|kr|co\.kr|go\.kr|ai|app)\b|웹|사이트|홈페이지|브라우저|browser|페이지|로그인|접속|들어가|열어서|클릭|예약|신청|주문|장바구니|메일|게시판|글\s*(올려|써)|댓글|검색해서|찾아서\s*(알려|정리)|폼|양식)",
+    )
+    .unwrap()
 });
 static LAST_DAYS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:최근|지난)\s*(\d{1,3})\s*일").unwrap());
@@ -170,6 +180,8 @@ pub fn interpret_with_rules(text: &str) -> Interpretation {
         Intent::ActionsFailures {
             period: period(text),
         }
+    } else if WEB_WORDS.is_match(text) {
+        Intent::WebTask
     } else if SETUP_WORDS.is_match(text) {
         Intent::DevSetup {
             repo_hint: repo_hint(text),
@@ -233,6 +245,23 @@ mod tests {
             repo_hint("폴더에이아이를 빌드해줘").as_deref(),
             Some("폴더에이아이")
         );
+    }
+
+    #[test]
+    fn web_tasks() {
+        for t in [
+            "네이버 메일에서 오늘 온 메일 제목 정리해줘",
+            "example.com에 로그인해서 이번 달 청구서 찾아줘",
+            "회사 게시판에 공지 글 올려줘",
+            "https://news.ycombinator.com 상위 글 5개 알려줘",
+        ] {
+            assert_eq!(interpret_with_rules(t).intent, Intent::WebTask, "{t}");
+        }
+        // Still the earlier tasks.
+        assert!(matches!(
+            interpret_with_rules("이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.").intent,
+            Intent::DevSetup { .. }
+        ));
     }
 
     #[test]

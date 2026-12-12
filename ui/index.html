@@ -27,6 +27,7 @@
           <p class="muted">이렇게 요청해 보세요</p>
           <button class="chip" data-example="이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.">이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.</button>
           <button class="chip" data-example="내 GitHub 프로젝트 중 이번 주에 실패한 Actions를 모아줘.">내 GitHub 프로젝트 중 이번 주에 실패한 Actions를 모아줘.</button>
+          <button class="chip" data-example="Hacker News 첫 페이지에서 인기 글 5개를 골라 한 줄씩 요약해줘.">Hacker News 첫 페이지에서 인기 글 5개를 골라 한 줄씩 요약해줘.</button>
         </section>
 
         <section id="jobs" aria-live="polite"></section>
@@ -70,7 +71,28 @@
             <p class="hint">GitHub Enterprise Server는 https://호스트/api/v3</p>
           </div>
 
-          <h3>요청 해석</h3>
+          <h3>웹 작업</h3>
+          <div class="field">
+            <label for="browser-choice">브라우저</label>
+            <div class="row">
+              <select id="browser-choice">
+                <option value="auto">자동 (Edge 우선)</option>
+                <option value="edge">Microsoft Edge</option>
+                <option value="chrome">Google Chrome</option>
+                <option value="custom">직접 지정</option>
+              </select>
+              <input id="browser-path" type="text" placeholder="C:\Program Files\…\msedge.exe" hidden />
+              <button id="open-browser" class="btn">Edwin 브라우저 열기</button>
+            </div>
+            <p id="browser-state" class="hint"></p>
+            <p class="hint">
+              웹 작업은 평소 쓰는 브라우저와 분리된 Edwin 전용 프로필에서 실행합니다. 이 창에서 사이트에 한 번 로그인해 두면 다음 작업부터 로그인 상태가 유지됩니다.
+              보내기·게시·제출·구매처럼 결과가 남는 동작은 실행 전에 확인을 받고, 비밀번호는 입력하지 않습니다.
+              프로필 위치: <code id="browser-profile"></code>
+            </p>
+          </div>
+
+          <h3>Claude API</h3>
           <div class="field">
             <label><input id="use-claude" type="checkbox" /> Claude API로 요청 해석 (키가 없으면 내장 규칙 사용)</label>
             <div class="row">

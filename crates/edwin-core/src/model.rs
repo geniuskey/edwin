@@ -119,6 +119,23 @@ pub enum Prompt {
     },
     #[serde(rename_all = "camelCase")]
     ConnectGitHub { message: String },
+    /// A Claude API key is needed (web tasks).
+    #[serde(rename_all = "camelCase")]
+    ApiKey { message: String },
+    /// A free-text question from the web agent. `login`: the user should
+    /// sign in in Edwin's browser window, then answer.
+    #[serde(rename_all = "camelCase")]
+    Ask { question: String, login: bool },
+    /// Confirm one consequential browser action before it runs.
+    #[serde(rename_all = "camelCase")]
+    ConfirmAction {
+        message: String,
+        /// "버튼 ‘보내기’ 클릭".
+        action: String,
+        /// Host name of the page, e.g. "mail.example.com".
+        site: String,
+        url: String,
+    },
 }
 
 /// The user's answer to a [`Prompt`].
@@ -136,6 +153,11 @@ pub enum Response {
     },
     /// The account was connected (or the user wants to try again).
     Retry,
+    #[serde(rename_all = "camelCase")]
+    Answer { text: String },
+    /// `allow_site`: also allow later actions on the same site in this job.
+    #[serde(rename_all = "camelCase")]
+    ConfirmAction { approved: bool, allow_site: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,11 +235,35 @@ pub struct FailuresReport {
     pub failures: Vec<FailedRun>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserReport {
+    pub goal: String,
+    /// Claude's final answer, plain text.
+    pub answer: Option<String>,
+    pub turns: u32,
+    pub actions: u32,
+    /// Hosts the browser visited.
+    pub sites: Vec<String>,
+    pub final_url: Option<String>,
+    pub usage: TokenUsage,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum JobResult {
     Setup(SetupReport),
     ActionsFailures(FailuresReport),
+    Browser(BrowserReport),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

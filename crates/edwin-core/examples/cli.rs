@@ -6,7 +6,7 @@
 //! or `gh auth token`; nothing is written to the credential store.
 
 use edwin_core::model::*;
-use edwin_core::settings::{MemoryStore, Settings};
+use edwin_core::settings::{MemoryStore, Secret, Settings};
 use edwin_core::{Context, EventSink, JobManager};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
@@ -58,12 +58,14 @@ async fn main() {
         settings.scan_roots = roots.split(':').map(str::to_string).collect();
     }
     let log_dir = std::env::temp_dir().join("edwin-cli-logs");
-    let ctx = Arc::new(Context::new(
-        settings,
-        None,
-        Arc::new(MemoryStore::default()),
-        log_dir,
-    ));
+    if let Ok(b) = std::env::var("EDWIN_BROWSER") {
+        settings.browser = b;
+    }
+    let mut ctx = Context::new(settings, None, Arc::new(MemoryStore::default()), log_dir);
+    if let Ok(p) = std::env::var("EDWIN_BROWSER_PROFILE") {
+        ctx = ctx.with_browser_profile(p.into());
+    }
+    let ctx = Arc::new(ctx);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let jobs = JobManager::new(
         ctx,
@@ -137,6 +139,50 @@ async fn main() {
                         }
                     }
                 }
+                Prompt::ApiKey { message } => {
+                    println!("{message}");
+                    let k = ask("Claude API 키 (빈 줄 = 취소):");
+                    if k.is_empty() {
+                        jobs.cancel(&id);
+                        continue;
+                    }
+                    let _ = jobs.context().secrets.set(Secret::AnthropicKey, &k);
+                    Response::Retry
+                }
+                Prompt::Ask { question, login } => {
+                    println!(
+                        "\n❓ {question}{}",
+                        if *login {
+                            "\n   (Edwin 브라우저 창에서 직접 로그인하세요)"
+                        } else {
+                            ""
+                        }
+                    );
+                    Response::Answer { text: ask("답:") }
+                }
+                Prompt::ConfirmAction {
+                    message,
+                    action,
+                    url,
+                    ..
+                } => {
+                    println!("\n⚠ {message}\n   동작: {action}\n   페이지: {url}");
+                    match ask("실행할까요? y = 예, a = 이 사이트는 계속 허용, n = 아니오:").as_str()
+                    {
+                        "y" => Response::ConfirmAction {
+                            approved: true,
+                            allow_site: false,
+                        },
+                        "a" => Response::ConfirmAction {
+                            approved: true,
+                            allow_site: true,
+                        },
+                        _ => Response::ConfirmAction {
+                            approved: false,
+                            allow_site: false,
+                        },
+                    }
+                }
                 Prompt::ConnectGitHub { message } => {
                     println!("{message}");
                     if !ask("GITHUB_TOKEN을 설정하거나 gh auth login 후 Enter (q = 취소):")
@@ -203,6 +249,20 @@ async fn main() {
                         if let Some(x) = &b.error_excerpt {
                             println!("{x}");
                         }
+                    }
+                }
+                Some(JobResult::Browser(r)) => {
+                    println!(
+                        "요청 {}회 · 동작 {}회 · 사이트 {:?} · 토큰 입력 {} (캐시 {}) / 출력 {}",
+                        r.turns,
+                        r.actions,
+                        r.sites,
+                        r.usage.input,
+                        r.usage.cache_read,
+                        r.usage.output
+                    );
+                    if let Some(a) = &r.answer {
+                        println!("\n{a}");
                     }
                 }
                 None => {}

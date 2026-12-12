@@ -273,7 +273,7 @@ impl JobCtx {
     pub async fn ask(&self, prompt: Prompt) -> JobResultT<Response> {
         let (tx, rx) = oneshot::channel();
         let status = match prompt {
-            Prompt::Approve { .. } => JobStatus::AwaitingApproval,
+            Prompt::Approve { .. } | Prompt::ConfirmAction { .. } => JobStatus::AwaitingApproval,
             _ => JobStatus::NeedsInput,
         };
         let resume = {
@@ -437,8 +437,9 @@ async fn run(jc: &JobCtx, request: &str) -> JobResultT<String> {
     match interpretation.intent {
         Intent::DevSetup { repo_hint } => crate::setup_job::run(jc, repo_hint).await,
         Intent::ActionsFailures { period } => crate::actions_job::run(jc, period).await,
+        Intent::WebTask => crate::browser_job::run(jc, request).await,
         Intent::Unsupported => Err(JobError::Failed(
-            "아직 처리할 수 없는 요청입니다. 지금은 ‘개발환경 셋업·빌드’와 ‘GitHub Actions 실패 조회’를 할 수 있습니다.".into(),
+            "아직 처리할 수 없는 요청입니다. 지금은 ‘개발환경 셋업·빌드’, ‘GitHub Actions 실패 조회’, ‘웹 작업(브라우저)’을 할 수 있습니다.".into(),
         )),
     }
 }

@@ -16,6 +16,8 @@ pub struct Settings {
     pub use_claude: bool,
     /// Hide the launcher when it loses focus.
     pub hide_on_blur: bool,
+    /// Browser for web tasks: "auto", "edge", "chrome" or a path to the executable.
+    pub browser: String,
 }
 
 impl Default for Settings {
@@ -26,6 +28,7 @@ impl Default for Settings {
             github_api: "https://api.github.com".into(),
             use_claude: true,
             hide_on_blur: true,
+            browser: "auto".into(),
         }
     }
 }
