@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::DialogExt;
@@ -26,6 +27,11 @@ struct AppState {
     jobs: JobManager,
     /// Keep the launcher open while a native dialog has focus.
     pinned: AtomicBool,
+    /// Hide on blur only after the shown launcher really got focus: Windows may
+    /// refuse focus to a window shown from the background.
+    focused_since_show: AtomicBool,
+    /// Opened by hand: show the launcher once its page has loaded.
+    show_on_load: AtomicBool,
     hotkey: Mutex<Option<String>>,
 }
 
@@ -97,6 +103,9 @@ fn show_launcher(app: &AppHandle) {
         let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
         let y = area.position.y + (area.size.height as f64 * 0.16) as i32;
         let _ = w.set_position(PhysicalPosition::new(x, y));
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        state.focused_since_show.store(false, Ordering::SeqCst);
     }
     let _ = w.unminimize();
     let _ = w.show();
@@ -550,6 +559,8 @@ pub fn run() {
             app.manage(AppState {
                 jobs,
                 pinned: AtomicBool::new(false),
+                focused_since_show: AtomicBool::new(false),
+                show_on_load: AtomicBool::new(!std::env::args().any(|a| a == AUTOSTART_ARG)),
                 hotkey: Mutex::new(None),
             });
 
@@ -557,10 +568,6 @@ pub fn run() {
             if first_run && !cfg!(debug_assertions) {
                 // Start with Windows by default; the user can turn it off in settings.
                 let _ = handle.autolaunch().enable();
-            }
-            // Opened by hand: show something. Started at sign-in: stay in the tray.
-            if !std::env::args().any(|a| a == AUTOSTART_ARG) {
-                show_launcher(&handle);
             }
             if let Err(e) = register_hotkey(&handle, &hotkey) {
                 let _ = handle
@@ -574,16 +581,31 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_page_load(|webview, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                let app = webview.app_handle();
+                if app.state::<AppState>().show_on_load.swap(false, Ordering::SeqCst) {
+                    show_launcher(app);
+                }
+            }
+        })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 // Closing only hides: jobs keep running in the tray.
                 api.prevent_close();
                 let _ = window.hide();
             }
+            WindowEvent::Focused(true) => {
+                let app = window.app_handle();
+                app.state::<AppState>()
+                    .focused_since_show
+                    .store(true, Ordering::SeqCst);
+            }
             WindowEvent::Focused(false) => {
                 let app = window.app_handle();
                 let state = app.state::<AppState>();
                 if state.jobs.context().settings().hide_on_blur
+                    && state.focused_since_show.load(Ordering::SeqCst)
                     && !state.pinned.load(Ordering::SeqCst)
                 {
                     let _ = window.hide();
