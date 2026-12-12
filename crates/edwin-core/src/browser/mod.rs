@@ -211,6 +211,9 @@ impl Browser {
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
+            // Otherwise Edge signs a new profile in to the Windows account and
+            // opens a sync tab that Edwin would follow as the active tab.
+            .arg("--disable-sync")
             .arg("--disable-features=Translate,msEdgeSidebarV2,CalculateNativeWinOcclusion")
             // Keep painting and handling input while behind other windows.
             .arg("--disable-backgrounding-occluded-windows")
@@ -1176,12 +1179,15 @@ impl Browser {
                 if !matches!(parsed.scheme(), "http" | "https") {
                     bail!("Error: Navigation refused. Only http and https URLs are allowed.");
                 }
+                // Proxy auto-detection (WPAD) can hold a new profile's first
+                // navigation for 30 seconds before it commits.
                 let r = self
                     .cdp
-                    .call(
+                    .call_timeout(
                         "Page.navigate",
                         json!({"url": parsed.as_str()}),
                         Some(&session),
+                        Duration::from_secs(60),
                     )
                     .await?;
                 if let Some(err) = r
