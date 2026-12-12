@@ -337,6 +337,20 @@ async fn llm_test(state: tauri::State<'_, AppState>) -> Result<String, String> {
     ))
 }
 
+/// The models the server offers, using the settings form's current values
+/// (saved or not) and the stored API key.
+#[tauri::command]
+async fn llm_models(
+    state: tauri::State<'_, AppState>,
+    llm: edwin_core::settings::LlmSettings,
+) -> Result<Vec<String>, String> {
+    let ctx = state.jobs.context().clone();
+    let cfg = ctx.llm_connection(&llm)?;
+    edwin_core::llm::models(&ctx.http, &cfg)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Open Edwin's own browser window, e.g. to sign in to sites before a web task.
 #[tauri::command]
 async fn open_browser(state: tauri::State<'_, AppState>) -> Result<String, String> {
@@ -528,6 +542,7 @@ pub fn run() {
             github_disconnect,
             set_llm_key,
             llm_test,
+            llm_models,
             open_browser,
             hide_window,
             set_pinned,

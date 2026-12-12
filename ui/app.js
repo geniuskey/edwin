@@ -570,7 +570,7 @@ async function showSettings() {
   state.settings = v.settings;
   $("#use-llm").checked = v.settings.useLlm;
   $("#llm-url").value = v.settings.llm.baseUrl;
-  $("#llm-model").value = v.settings.llm.model;
+  fillModels([], v.settings.llm.model);
   $("#llm-key-header").value = v.settings.llm.apiKeyHeader;
   $("#llm-headers").value = v.settings.llm.headers;
   $("#llm-vision").checked = v.settings.llm.vision;
@@ -592,6 +592,69 @@ async function showSettings() {
   $("#version").textContent = `v${v.version}`;
   $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
   refreshGitHub();
+  loadModels();
+}
+
+// ---- LLM model picker: the server's GET /models, or a name typed in.
+const CUSTOM_MODEL = "__custom__";
+
+function formLlm() {
+  return {
+    baseUrl: $("#llm-url").value.trim(),
+    model: modelValue(),
+    apiKeyHeader: $("#llm-key-header").value.trim() || "Authorization",
+    headers: $("#llm-headers").value,
+    vision: $("#llm-vision").checked,
+  };
+}
+
+function modelValue() {
+  const sel = $("#llm-model");
+  return sel.value === CUSTOM_MODEL ? $("#llm-model-custom").value.trim() : sel.value;
+}
+
+function fillModels(models, current) {
+  const sel = $("#llm-model");
+  const names = current && !models.includes(current) ? [current, ...models] : models;
+  sel.innerHTML =
+    names.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("") +
+    `<option value="${CUSTOM_MODEL}">직접 입력…</option>`;
+  sel.value = current || names[0] || CUSTOM_MODEL;
+  $("#llm-model-custom").value = sel.value === CUSTOM_MODEL ? current : "";
+  syncModelInput();
+}
+
+function syncModelInput(focus = false) {
+  const custom = $("#llm-model").value === CUSTOM_MODEL;
+  $("#llm-model-custom").hidden = !custom;
+  if (custom && focus) $("#llm-model-custom").focus();
+}
+
+let modelsRequest = 0;
+async function loadModels() {
+  const el = $("#llm-models-msg");
+  const current = modelValue();
+  const id = ++modelsRequest;
+  el.className = "hint";
+  el.textContent = "모델 목록을 가져오는 중…";
+  try {
+    const models = await invoke("llm_models", { llm: formLlm() });
+    if (id !== modelsRequest) return;
+    fillModels(models, current);
+    el.textContent = models.length
+      ? `서버에서 모델 ${models.length}개를 가져왔습니다.`
+      : "서버가 알려 준 모델이 없습니다. 직접 입력하세요.";
+  } catch (e) {
+    if (id !== modelsRequest) return;
+    el.textContent = `모델 목록을 가져오지 못했습니다: ${e} — 직접 입력할 수 있습니다.`;
+    el.className = "hint error";
+  }
+}
+
+$("#llm-model").addEventListener("change", () => syncModelInput(true));
+$("#llm-models-refresh").addEventListener("click", loadModels);
+for (const id of ["#llm-url", "#llm-key-header", "#llm-headers"]) {
+  $(id).addEventListener("change", loadModels);
 }
 
 async function refreshGitHub() {
@@ -622,13 +685,7 @@ $("#settings-save").addEventListener("click", async () => {
     scanRoots: $("#scan-roots").value.split("\n").map((s) => s.trim()).filter(Boolean),
     githubApi: $("#gh-api").value.trim() || "https://api.github.com",
     useLlm: $("#use-llm").checked,
-    llm: {
-      baseUrl: $("#llm-url").value.trim(),
-      model: $("#llm-model").value.trim(),
-      apiKeyHeader: $("#llm-key-header").value.trim() || "Authorization",
-      headers: $("#llm-headers").value,
-      vision: $("#llm-vision").checked,
-    },
+    llm: formLlm(),
     browser: $("#browser-choice").value === "custom" ? $("#browser-path").value.trim() || "auto" : $("#browser-choice").value,
   };
   try {

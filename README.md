@@ -40,7 +40,7 @@ Edwin은 Windows 어디에서든 단축키로 불러, 자연어로 웹 작업과
 ### 계정과 키
 
 - **GitHub**: 이 순서로 찾습니다. ① 설정에서 넣은 토큰(Windows 자격 증명 관리자에 보관) ② 환경 변수 `GITHUB_TOKEN`/`GH_TOKEN` ③ GitHub CLI 로그인(`gh auth login`). 클래식 토큰은 `repo` 권한, 세분화된 토큰은 Actions·Metadata 읽기 권한이 필요합니다. GitHub Enterprise Server는 설정에서 API 주소를 `https://호스트/api/v3`로 바꿉니다.
-- **LLM API**: OpenAI 호환 Chat Completions API를 씁니다(OpenAI, Azure OpenAI, 사내 LLM 게이트웨이, vLLM, Ollama, LM Studio 등). 설정에서 API 주소, 모델, API 키(Windows 자격 증명 관리자에 보관), 키를 보낼 헤더(`Authorization`이면 `Bearer 키`, `api-key` 같은 다른 이름이면 키 그대로), 추가 헤더(한 줄에 `이름: 값`, 값에 `${환경변수}` 사용 가능)를 정하고 ‘연결 테스트’로 확인합니다. 설정이 비어 있으면 `OPENAI_BASE_URL`, `EDWIN_LLM_MODEL`, `OPENAI_API_KEY` 환경 변수를 씁니다.
+- **LLM API**: OpenAI 호환 Chat Completions API를 씁니다(OpenAI, Azure OpenAI, 사내 LLM 게이트웨이, vLLM, Ollama, LM Studio 등). 설정에서 API 주소, 모델(서버의 `/models` 목록에서 고르거나 직접 입력), API 키(Windows 자격 증명 관리자에 보관), 키를 보낼 헤더(`Authorization`이면 `Bearer 키`, `api-key` 같은 다른 이름이면 키 그대로), 추가 헤더(한 줄에 `이름: 값`, 값에 `${환경변수}` 사용 가능)를 정하고 ‘연결 테스트’로 확인합니다. 설정이 비어 있으면 `OPENAI_BASE_URL`, `EDWIN_LLM_MODEL`, `OPENAI_API_KEY` 환경 변수를 씁니다.
   - 요청 해석: JSON 스키마 응답(`response_format`)으로 해석하고, 서버가 지원하지 않으면 일반 응답에서 JSON을 읽습니다. LLM이 없거나 실패하면 내장 규칙으로 해석하므로 개발환경 셋업과 Actions 조회는 LLM 없이도 동작합니다.
   - 웹 작업: 도구 호출을 지원하는 모델이 필요합니다. 설정이 없으면 작업 화면에서 바로 입력할 수 있습니다. 긴 작업에서 대화가 커지지 않도록 최근 스크린샷 2장만 남기고, 오래된 긴 도구 결과는 줄여서 보냅니다.
 

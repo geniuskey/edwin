@@ -27,17 +27,48 @@ pub struct LlmConfig {
 
 impl LlmConfig {
     pub fn endpoint(&self) -> Result<reqwest::Url, String> {
+        self.url("chat/completions")
+    }
+
+    /// GET here lists the server's models.
+    pub fn models_url(&self) -> Result<reqwest::Url, String> {
+        self.url("models")
+    }
+
+    /// The base URL with `suffix` appended to its path; any query (Azure's
+    /// api-version) is kept. A base that already ends in /chat/completions
+    /// is taken as the full chat URL.
+    fn url(&self, suffix: &str) -> Result<reqwest::Url, String> {
         let mut url = reqwest::Url::parse(self.base_url.trim())
             .map_err(|e| format!("LLM API 주소가 올바르지 않습니다: {e}"))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err("LLM API 주소는 http 또는 https여야 합니다".into());
         }
-        // Append to the path and keep any query (Azure's api-version).
-        let path = url.path().trim_end_matches('/').to_string();
-        if !path.ends_with("/chat/completions") {
-            url.set_path(&format!("{path}/chat/completions"));
-        }
+        let path = url.path().trim_end_matches('/');
+        let base = path.strip_suffix("/chat/completions").unwrap_or(path);
+        url.set_path(&format!("{base}/{suffix}"));
         Ok(url)
+    }
+
+    /// Adds the API key and the extra headers.
+    fn authorize(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
+            let header = if self.key_header.trim().is_empty() {
+                "Authorization"
+            } else {
+                self.key_header.trim()
+            };
+            let value = if header.eq_ignore_ascii_case("authorization") {
+                format!("Bearer {key}")
+            } else {
+                key.to_string()
+            };
+            req = req.header(header, value);
+        }
+        for (name, value) in &self.headers {
+            req = req.header(name.as_str(), expand_env(value));
+        }
+        req
     }
 }
 
@@ -94,41 +125,66 @@ pub async fn chat(
 ) -> Result<Value, ApiError> {
     let url = cfg.endpoint().map_err(ApiError::Other)?;
     body["model"] = json!(cfg.model);
-    let mut req = http
+    let req = http
         .post(url)
         .timeout(timeout)
         .header("content-type", "application/json");
-    if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
-        let header = if cfg.key_header.trim().is_empty() {
-            "Authorization"
-        } else {
-            cfg.key_header.trim()
-        };
-        let value = if header.eq_ignore_ascii_case("authorization") {
-            format!("Bearer {key}")
-        } else {
-            key.to_string()
-        };
-        req = req.header(header, value);
-    }
-    for (name, value) in &cfg.headers {
-        req = req.header(name.as_str(), expand_env(value));
-    }
-    let resp = req.json(&body).send().await.map_err(|e| {
-        let detail = if e.is_timeout() {
-            "응답 시간 초과".to_string()
-        } else {
-            e.to_string()
-        };
-        ApiError::Transient(detail, None)
-    })?;
-    let status = resp.status();
-    if status.is_success() {
+    let resp = cfg
+        .authorize(req)
+        .json(&body)
+        .send()
+        .await
+        .map_err(send_error)?;
+    if resp.status().is_success() {
         return resp
             .json()
             .await
             .map_err(|e| ApiError::Transient(format!("응답 해석 실패: {e}"), None));
     }
+    Err(status_error(resp).await)
+}
+
+/// GET /models: the model ids the server offers, sorted.
+pub async fn models(http: &reqwest::Client, cfg: &LlmConfig) -> Result<Vec<String>, ApiError> {
+    let url = cfg.models_url().map_err(ApiError::Other)?;
+    let req = http.get(url).timeout(Duration::from_secs(20));
+    let resp = cfg.authorize(req).send().await.map_err(send_error)?;
+    if !resp.status().is_success() {
+        return Err(status_error(resp).await);
+    }
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| ApiError::Other(format!("모델 목록 응답을 해석할 수 없습니다: {e}")))?;
+    Ok(model_ids(&v))
+}
+
+/// `{"data": [{"id": ...}]}` (OpenAI and most servers) or `{"models": [{"name": ...}]}`.
+fn model_ids(v: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = v["data"]
+        .as_array()
+        .or(v["models"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str().or(m["name"].as_str()).or(m.as_str()))
+        .map(str::to_string)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn send_error(e: reqwest::Error) -> ApiError {
+    let detail = if e.is_timeout() {
+        "응답 시간 초과".to_string()
+    } else {
+        e.to_string()
+    };
+    ApiError::Transient(detail, None)
+}
+
+async fn status_error(resp: reqwest::Response) -> ApiError {
+    let status = resp.status();
     let retry_after = resp
         .headers()
         .get("retry-after")
@@ -146,13 +202,13 @@ pub async fn chat(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| text.chars().take(300).collect());
-    Err(match status.as_u16() {
+    match status.as_u16() {
         401 | 403 => ApiError::Unauthorized(status.as_u16()),
         408 | 409 | 429 | 500..=599 => {
             ApiError::Transient(format!("{status} {message}"), retry_after)
         }
         _ => ApiError::Other(format!("{status} {message}")),
-    })
+    }
 }
 
 static THINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<think>.*?</think>").unwrap());
@@ -347,6 +403,30 @@ mod tests {
             "https://gw/v1/chat/completions"
         );
         assert!(cfg("ftp://x").endpoint().is_err());
+        assert_eq!(
+            cfg("http://localhost:11434/v1/")
+                .models_url()
+                .unwrap()
+                .as_str(),
+            "http://localhost:11434/v1/models"
+        );
+        assert_eq!(
+            cfg("https://gw/v1/chat/completions?k=1")
+                .models_url()
+                .unwrap()
+                .as_str(),
+            "https://gw/v1/models?k=1"
+        );
+    }
+
+    #[test]
+    fn lists_model_ids() {
+        let openai =
+            json!({"object": "list", "data": [{"id": "gpt-b"}, {"id": "gpt-a"}, {"id": "gpt-a"}]});
+        assert_eq!(model_ids(&openai), vec!["gpt-a", "gpt-b"]);
+        let ollama = json!({"models": [{"name": "llama3:8b"}]});
+        assert_eq!(model_ids(&ollama), vec!["llama3:8b"]);
+        assert!(model_ids(&json!({})).is_empty());
     }
 
     #[test]

@@ -99,7 +99,12 @@
             <input id="llm-url" type="text" placeholder="https://api.openai.com/v1" />
             <p class="hint">끝에 /chat/completions를 붙여 호출합니다. Azure처럼 ?api-version=…이 있으면 그대로 둡니다.</p>
             <label for="llm-model">모델</label>
-            <input id="llm-model" type="text" placeholder="모델 이름" />
+            <div class="row">
+              <select id="llm-model"></select>
+              <input id="llm-model-custom" type="text" placeholder="모델 이름" hidden />
+              <button id="llm-models-refresh" class="btn">목록 새로고침</button>
+            </div>
+            <p id="llm-models-msg" class="hint"></p>
             <label for="llm-key">API 키</label>
             <div class="row">
               <input id="llm-key" type="password" placeholder="새 키 입력" />

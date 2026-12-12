@@ -87,7 +87,16 @@ impl Context {
     /// The LLM settings resolved for a call. Err explains what is missing.
     /// Empty settings fall back to OPENAI_BASE_URL (else OpenAI) and EDWIN_LLM_MODEL.
     pub fn llm(&self) -> Result<LlmConfig, String> {
-        let s = self.settings().llm;
+        let cfg = self.llm_connection(&self.settings().llm)?;
+        if cfg.model.is_empty() {
+            return Err("LLM 모델이 설정되지 않았습니다".into());
+        }
+        Ok(cfg)
+    }
+
+    /// `s` resolved like `llm`, but the model may be empty (to list models
+    /// before one is chosen).
+    pub fn llm_connection(&self, s: &crate::settings::LlmSettings) -> Result<LlmConfig, String> {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let base_url = Some(s.base_url.trim().to_string())
             .filter(|v| !v.is_empty())
@@ -96,14 +105,14 @@ impl Context {
         let model = Some(s.model.trim().to_string())
             .filter(|v| !v.is_empty())
             .or_else(|| env("EDWIN_LLM_MODEL"))
-            .ok_or("LLM 모델이 설정되지 않았습니다")?;
+            .unwrap_or_default();
         let headers = crate::llm::parse_headers(&s.headers)
             .map_err(|e| format!("추가 헤더 설정 오류: {e}"))?;
         let cfg = LlmConfig {
             base_url,
             model,
             api_key: self.llm_key(),
-            key_header: s.api_key_header,
+            key_header: s.api_key_header.clone(),
             headers,
             vision: s.vision,
         };
