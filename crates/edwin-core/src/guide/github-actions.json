@@ -1,0 +1,213 @@
+{
+  "id": "github-actions",
+  "title": "GitHub Actions 첫 워크플로 만들기",
+  "summary": "코드를 올릴 때마다 자동으로 실행되는 워크플로를 만들고 실행 결과를 확인해요.",
+  "site": "github.com",
+  "match": [
+    "actions?|액션|워크\\s*플로|workflow|\\bci\\b|자동\\s*(화|빌드|배포|실행)"
+  ],
+  "start": "https://github.com/",
+  "capture": [
+    {
+      "name": "login",
+      "selector": "meta[name=\"user-login\"]",
+      "attr": "content"
+    },
+    {
+      "url": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)"
+    }
+  ],
+  "steps": [
+    {
+      "title": "자동화 로봇을 만들어 봐요",
+      "body": "**GitHub Actions**는 저장소에 무슨 일이 생길 때(코드 push 등) 자동으로 명령을 실행해 주는 로봇이에요. 빌드, 테스트, 배포를 맡길 수 있어요.\n로봇이 할 일은 `.github/workflows/` 폴더의 **YAML 파일(워크플로)**에 적어요.\n오늘은 인사말을 출력하는 간단한 워크플로를 만들고, 실행 결과까지 확인해 볼게요."
+    },
+    {
+      "title": "GitHub에 로그인하기",
+      "body": "먼저 GitHub 계정으로 로그인해야 해요.\n오른쪽 위의 **Sign in**을 눌러 로그인하세요. 계정이 없다면 **Sign up**으로 만들 수 있어요.\nEdwin은 비밀번호를 입력하지 않아요. 직접 입력해 주세요.",
+      "tip": "한 번 로그인하면 Edwin 브라우저에 로그인 상태가 남아서, 다음 가이드부터는 이 단계를 건너뛰어요.",
+      "target": [
+        {
+          "selector": "a[href^=\"/login\"]",
+          "text": "Sign in"
+        },
+        {
+          "selector": "a[href^=\"/login\"]"
+        }
+      ],
+      "done": {
+        "present": "meta[name=\"user-login\"][content]:not([content=\"\"])"
+      },
+      "skip": {
+        "present": "meta[name=\"user-login\"][content]:not([content=\"\"])"
+      }
+    },
+    {
+      "title": "저장소 페이지 열기",
+      "body": "이번 가이드를 적용할 **저장소 페이지**로 가 볼게요.\n- 왼쪽의 **Top repositories** 목록에서 저장소 이름을 누르거나\n- 오른쪽 위 프로필 사진 → **Repositories**에서 고르세요.\n저장소 페이지가 열리면 자동으로 다음 단계로 넘어가요.",
+      "tip": "아직 저장소가 없다면 먼저 ‘GitHub 저장소 만들기’ 가이드를 해 보세요.",
+      "done": {
+        "url": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)"
+      },
+      "skip": {
+        "url": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)"
+      }
+    },
+    {
+      "title": "Actions 탭 열기",
+      "body": "**{repo}** 저장소에 왔어요. 위쪽 탭에서 **Actions**를 누르세요.",
+      "page": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)",
+      "goto": "https://github.com/{owner}/{repo}/actions/new",
+      "target": [
+        {
+          "selector": "a[data-tab-item=\"actions\"]"
+        },
+        {
+          "selector": "nav[aria-label=\"Repository\"] a[href$=\"/actions\"]"
+        }
+      ],
+      "done": {
+        "url": "/actions(?:/new)?/?(?:[?#].*)?$"
+      }
+    },
+    {
+      "title": "빈 워크플로 시작하기",
+      "body": "여러 템플릿이 보이지만, 처음엔 직접 써 보는 게 가장 잘 이해돼요.\n**set up a workflow yourself** 링크를 누르세요.",
+      "tip": "이미 워크플로가 있는 저장소라면 왼쪽 위 **New workflow**를 먼저 누르세요.",
+      "page": "/actions",
+      "goto": "https://github.com/{owner}/{repo}/actions/new",
+      "target": [
+        {
+          "selector": "main a",
+          "text": "set up a workflow yourself"
+        },
+        {
+          "selector": "main a[href*=\"workflow_template=blank\"]"
+        },
+        {
+          "selector": "a[href$=\"/actions/new\"]",
+          "text": "New workflow"
+        }
+      ],
+      "done": {
+        "url": "/new/[^?]+\\?.*filename=\\.github"
+      }
+    },
+    {
+      "title": "워크플로 파일 이름",
+      "body": "파일은 `.github/workflows/` 폴더에 만들어져요. 이름은 `main.yml` 그대로 둬도 되고, `hello.yml`처럼 바꿔도 돼요.\n확장자는 꼭 `.yml`이어야 해요.",
+      "page": "/new/[^?]+\\?.*filename=\\.github",
+      "target": [
+        {
+          "selector": "input[aria-label=\"File name\"]"
+        }
+      ]
+    },
+    {
+      "title": "워크플로 내용 붙여넣기",
+      "body": "아래 **복사하기**를 누른 뒤, 편집기를 클릭하고 **Ctrl+A**(기존 내용 전체 선택) → **Ctrl+V**로 붙여 넣으세요.\n- `on`: 언제 실행할지 (push할 때, 그리고 수동 실행)\n- `runs-on`: 어떤 컴퓨터에서 (GitHub가 빌려주는 Ubuntu)\n- `steps`: 차례로 할 일",
+      "code": "name: Hello Edwin\n\non:\n  push:\n  workflow_dispatch:\n\njobs:\n  hello:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - name: 인사하기\n        run: echo \"안녕하세요, GitHub Actions!\"\n      - name: 저장소 파일 보기\n        run: ls -la\n",
+      "tip": "YAML은 **들여쓰기(띄어쓰기 2칸)**가 중요해요. 복사해 붙이면 그대로 맞아요.",
+      "page": "/new/[^?]+\\?.*filename=\\.github",
+      "target": [
+        {
+          "selector": "[data-testid=\"codemirror-editor\"]"
+        },
+        {
+          "selector": ".cm-editor"
+        }
+      ]
+    },
+    {
+      "title": "커밋하기 (1/2)",
+      "body": "오른쪽 위 **Commit changes...** 버튼을 누르세요. 파일을 저장소에 저장하는 걸 **커밋**이라고 해요.",
+      "page": "/new/[^?]+\\?.*filename=\\.github",
+      "target": [
+        {
+          "selector": "main button",
+          "text": "Commit changes"
+        },
+        {
+          "selector": "button",
+          "text": "Commit changes"
+        }
+      ],
+      "done": {
+        "exists": [
+          {
+            "selector": "[role=dialog] button",
+            "text": "Commit changes"
+          }
+        ]
+      }
+    },
+    {
+      "title": "커밋하기 (2/2)",
+      "body": "창이 열렸어요. **Commit message**는 그대로 둬도 돼요.\n**Commit directly to the main branch**가 선택된 상태에서 **Commit changes**를 누르세요.",
+      "target": [
+        {
+          "selector": "[role=dialog] button",
+          "text": "Commit changes"
+        }
+      ],
+      "done": {
+        "url": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)",
+        "not": {
+          "url": "/new/[^?]+\\?.*filename="
+        }
+      }
+    },
+    {
+      "title": "로봇이 일하는지 보러 가기",
+      "body": "커밋하자마자 워크플로가 실행됐어요! 위쪽 **Actions** 탭을 눌러 확인해 볼까요?",
+      "page": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)",
+      "goto": "https://github.com/{owner}/{repo}/actions",
+      "target": [
+        {
+          "selector": "a[data-tab-item=\"actions\"]"
+        },
+        {
+          "selector": "nav[aria-label=\"Repository\"] a[href$=\"/actions\"]"
+        }
+      ],
+      "done": {
+        "url": "/actions/?(?:[?#].*)?$"
+      }
+    },
+    {
+      "title": "실행 기록 열기",
+      "body": "목록 맨 위에 방금 커밋으로 시작된 실행이 보여요.\n- 🟡 노란 원: 실행 중\n- ✅ 초록 체크: 성공\n- ❌ 빨간 X: 실패\n실행 제목을 눌러 자세히 보세요.",
+      "page": "/actions",
+      "goto": "https://github.com/{owner}/{repo}/actions",
+      "target": [
+        {
+          "selector": "main a[href*=\"/actions/runs/\"]"
+        }
+      ],
+      "done": {
+        "url": "/actions/runs/\\d+"
+      }
+    },
+    {
+      "title": "로그 확인하기",
+      "body": "왼쪽의 **hello** 작업(job)을 누르면 단계별 로그가 보여요.\n**인사하기** 단계를 펼치면 `안녕하세요, GitHub Actions!`가 찍혀 있을 거예요.",
+      "page": "/actions/runs/\\d+",
+      "target": [
+        {
+          "selector": "a[href*=\"/job/\"]",
+          "text": "hello"
+        },
+        {
+          "selector": "a[href*=\"/job/\"]"
+        }
+      ],
+      "done": {
+        "url": "/actions/runs/\\d+/job/\\d+"
+      }
+    },
+    {
+      "title": "퀘스트 완료!",
+      "body": "첫 워크플로를 만들고 실행 결과까지 확인했어요. 🎉\n이제 `run:` 줄에 `npm test`, `pytest` 같은 명령을 넣으면 push할 때마다 자동으로 테스트가 돌아요.\n실패한 실행은 Edwin에게 **이번 주에 실패한 Actions 모아줘**라고 물어보면 한눈에 볼 수 있어요."
+    }
+  ]
+}

@@ -343,6 +343,16 @@ function resultSection(job) {
         · 토큰 입력 ${u.input.toLocaleString()}${u.cacheRead ? ` (캐시 ${u.cacheRead.toLocaleString()})` : ""} / 출력 ${u.output.toLocaleString()}</p>
       ${r.finalUrl ? `<button class="link" data-action="show-browser">브라우저 창 보기</button>` : ""}`;
   }
+  if (r.type === "guide") {
+    const pct = Math.round(((r.completed + r.skipped) / r.total) * 100);
+    return `
+      <div class="card ${r.finished ? "success" : ""}">
+        <h4>${r.finished ? "🏆 퀘스트 완료" : "가이드 진행"} · ${esc(r.title)}</h4>
+        <div class="progress"><i style="width:${pct}%"></i></div>
+        <p class="muted" style="margin:4px 0 0">${r.total}단계 중 ${r.completed}단계 완료${r.skipped ? ` · 건너뜀 ${r.skipped}` : ""}</p>
+        <div class="actions"><button class="btn" data-action="restart-guide" data-guide="${esc(r.guideId)}">${r.finished ? "다시 하기" : "처음부터 다시"}</button></div>
+      </div>`;
+  }
   if (r.type === "actionsFailures") {
     const range = `${fmtTime(r.since)} ~ ${r.until ? fmtTime(r.until) : "지금"}`;
     const skipped = r.reposSkipped.length
@@ -474,6 +484,9 @@ jobsEl.addEventListener("click", async (e) => {
     case "open-path":
       await call("open_path", { path: t.dataset.path });
       break;
+    case "restart-guide":
+      await startGuide(t.dataset.guide);
+      break;
   }
 });
 
@@ -546,6 +559,37 @@ $("#examples").addEventListener("click", (e) => {
 $("#clear-finished").addEventListener("click", async () => {
   await call("clear_finished");
 });
+
+// ---- guides ---------------------------------------------------------------
+
+async function startGuide(id) {
+  const jobId = await call("start_guide", { id });
+  state.expanded = jobId;
+  showJobs();
+}
+
+async function loadGuides() {
+  const v = await invoke("list_guides");
+  state.guidesDir = v.dir;
+  $("#quests").innerHTML = v.guides
+    .map(
+      (g, i) => `
+      <button class="quest" data-guide="${esc(g.id)}">
+        <span class="quest-no">${i + 1}</span>
+        <span class="quest-text"><strong>${esc(g.title)}</strong><span>${esc(g.summary)}</span></span>
+        <span class="quest-meta">${esc(g.site)}<br>${g.steps}단계</span>
+      </button>`,
+    )
+    .join("");
+  $("#guide-errors").hidden = !v.errors.length;
+  $("#guide-errors").textContent = v.errors.length ? `읽지 못한 가이드: ${v.errors.join(" / ")}` : "";
+}
+
+$("#quests").addEventListener("click", (e) => {
+  const q = e.target.closest("[data-guide]");
+  if (q) startGuide(q.dataset.guide);
+});
+$("#open-guides-dir").addEventListener("click", () => state.guidesDir && call("open_path", { path: state.guidesDir }));
 
 // ---- settings -------------------------------------------------------------
 
@@ -782,11 +826,13 @@ listen("job-updated", (e) => upsert(e.payload));
 listen("jobs-cleared", reload);
 listen("launcher-shown", async () => {
   await reload();
+  loadGuides();
   if ($("#settings").hidden) input.focus();
 });
 
 (async () => {
   await reload();
+  loadGuides();
   const v = await invoke("get_settings");
   $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
   input.focus();

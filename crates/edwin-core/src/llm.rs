@@ -1,6 +1,7 @@
 //! LLM access through any OpenAI-compatible Chat Completions API (OpenAI,
 //! Azure OpenAI, company gateways, vLLM, Ollama, LM Studio...).
 
+use crate::guide::Guide;
 use crate::intent::{Intent, Interpretation};
 use crate::period::Period;
 use regex::Regex;
@@ -258,11 +259,16 @@ Tasks:
   When no period is named, use this_week.
 - web_task: do something on websites in a web browser: open or sign in to a site, look things up and \
   summarize them, fill in forms, click through pages, post, book, order. Edwin drives a browser for these.
+- guide: the user wants to learn how to do something themselves, step by step (\"…하는 법 알려줘\", \"가이드\", \
+  \"어떻게 해?\", \"튜토리얼\"), and one of the guides listed below covers it. Set guide_id to its id. When they \
+  want Edwin to do it for them instead, use web_task.
 - unsupported: anything else.
 
-For fields that do not apply to the chosen task, use null for repo_hint and last_days and this_week for period.
+For fields that do not apply to the chosen task, use null for repo_hint, last_days and guide_id and this_week \
+for period.
 
-Reply with only a JSON object: {\"intent\": ..., \"repo_hint\": ..., \"period\": ..., \"last_days\": ...}";
+Reply with only a JSON object: {\"intent\": ..., \"repo_hint\": ..., \"period\": ..., \"last_days\": ..., \
+\"guide_id\": ...}";
 
 #[derive(Deserialize)]
 struct Routed {
@@ -273,18 +279,21 @@ struct Routed {
     period: Option<String>,
     #[serde(default)]
     last_days: Option<u32>,
+    #[serde(default)]
+    guide_id: Option<String>,
 }
 
 fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "intent": {"type": "string", "enum": ["dev_setup", "actions_failures", "web_task", "unsupported"]},
+            "intent": {"type": "string", "enum": ["dev_setup", "actions_failures", "web_task", "guide", "unsupported"]},
             "repo_hint": {"type": ["string", "null"]},
             "period": {"type": "string", "enum": ["today", "yesterday", "this_week", "last_week", "this_month", "last_days"]},
-            "last_days": {"type": ["integer", "null"]}
+            "last_days": {"type": ["integer", "null"]},
+            "guide_id": {"type": ["string", "null"]}
         },
-        "required": ["intent", "repo_hint", "period", "last_days"],
+        "required": ["intent", "repo_hint", "period", "last_days", "guide_id"],
         "additionalProperties": false
     })
 }
@@ -300,9 +309,17 @@ pub async fn interpret(
     http: &reqwest::Client,
     cfg: &LlmConfig,
     text: &str,
+    guides: &[&Guide],
 ) -> anyhow::Result<Interpretation> {
+    let mut system = ROUTER.to_string();
+    if !guides.is_empty() {
+        system.push_str("\n\nGuides:\n");
+        for g in guides {
+            system.push_str(&format!("- {}: {} — {}\n", g.id, g.title, g.summary));
+        }
+    }
     let messages = json!([
-        {"role": "system", "content": ROUTER},
+        {"role": "system", "content": system},
         {"role": "user", "content": text}
     ]);
     let structured = json!({
@@ -329,13 +346,20 @@ pub async fn interpret(
     let routed: Routed =
         serde_json::from_str(json_text).map_err(|e| anyhow::anyhow!("응답 해석 실패: {e}"))?;
     Ok(Interpretation {
-        intent: to_intent(routed),
+        intent: to_intent(routed, guides),
         by: "llm",
     })
 }
 
-fn to_intent(r: Routed) -> Intent {
+fn to_intent(r: Routed, guides: &[&Guide]) -> Intent {
     match r.intent.as_str() {
+        "guide" => match guides.iter().find(|g| Some(&g.id) == r.guide_id.as_ref()) {
+            Some(g) => Intent::Guide {
+                id: g.id.clone(),
+                title: g.title.clone(),
+            },
+            None => Intent::Unsupported,
+        },
         "dev_setup" => Intent::DevSetup {
             repo_hint: r
                 .repo_hint
@@ -452,13 +476,13 @@ mod tests {
             "답"
         );
         let r: Routed = serde_json::from_str(extract_json("```json\n{\"intent\":\"web_task\",\"repo_hint\":null,\"period\":\"this_week\",\"last_days\":null}\n```").unwrap()).unwrap();
-        assert_eq!(to_intent(r), Intent::WebTask);
+        assert_eq!(to_intent(r, &[]), Intent::WebTask);
         let r: Routed = serde_json::from_str(
             r#"{"intent":"actions_failures","period":"last_days","last_days":3}"#,
         )
         .unwrap();
         assert_eq!(
-            to_intent(r),
+            to_intent(r, &[]),
             Intent::ActionsFailures {
                 period: Period::LastDays(3)
             }

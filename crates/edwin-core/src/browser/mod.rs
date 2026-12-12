@@ -648,9 +648,45 @@ impl Browser {
         b
     }
 
-    /// Evaluate in Edwin's isolated world. Development aid (browser_probe).
+    /// Evaluate in Edwin's isolated world of the active tab (guided tours,
+    /// browser_probe).
     pub async fn eval_isolated(&mut self, expr: &str) -> Result<Value> {
         self.js(None, expr).await
+    }
+
+    pub async fn eval_isolated_in(&mut self, tab_id: &str, expr: &str) -> Result<Value> {
+        self.js(Some(tab_id), expr).await
+    }
+
+    /// Make the tab the user is looking at the active one (they opened or
+    /// switched tabs themselves). Returns the tab that was active before.
+    pub async fn follow_visible_tab(&mut self) -> Result<Option<String>> {
+        self.sync_tabs().await?;
+        if self.tabs.len() < 2 {
+            return Ok(None);
+        }
+        let visible = |v: Result<Value>| v.ok().is_some_and(|v| v == "visible");
+        let wait = Duration::from_secs(1);
+        if let Some(cur) = self.active.clone()
+            && visible(
+                self.eval_main(Some(&cur), "document.visibilityState", wait)
+                    .await,
+            )
+        {
+            return Ok(None);
+        }
+        let ids: Vec<String> = self.tabs.iter().map(|t| t.tab_id.clone()).collect();
+        for id in ids {
+            if visible(
+                self.eval_main(Some(&id), "document.visibilityState", wait)
+                    .await,
+            ) {
+                let previous = self.active.replace(id.clone());
+                self.front = Some(id);
+                return Ok(previous);
+            }
+        }
+        Ok(None)
     }
 
     pub fn current_url(&self) -> String {

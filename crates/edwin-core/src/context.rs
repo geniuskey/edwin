@@ -17,6 +17,8 @@ pub struct Context {
     pub log_dir: PathBuf,
     /// Edwin's own browser, shared by web tasks (one at a time).
     pub browser: BrowserManager,
+    /// Extra guided tours (`*.json`), e.g. for in-house sites.
+    pub guides_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -55,7 +57,18 @@ impl Context {
             shell: ShellEnv::new(),
             log_dir,
             browser: BrowserManager::new(default_browser_profile()),
+            guides_dir: None,
         }
+    }
+
+    pub fn with_guides_dir(mut self, dir: PathBuf) -> Self {
+        self.guides_dir = Some(dir);
+        self
+    }
+
+    /// Built-in guides and those in the guides folder.
+    pub fn guides(&self) -> Vec<(crate::guide::Guide, bool)> {
+        crate::guide::catalog(self.guides_dir.as_deref()).0
     }
 
     /// Keep the browser profile (sign-ins, cookies) in `dir`.

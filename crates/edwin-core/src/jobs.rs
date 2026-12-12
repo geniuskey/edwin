@@ -71,6 +71,24 @@ impl JobManager {
 
     /// Start a job for `request`. Must be called inside a Tokio runtime.
     pub fn submit(&self, request: &str) -> String {
+        self.spawn(request, None)
+    }
+
+    /// Start a guided tour directly, without interpreting a request.
+    pub fn submit_guide(&self, id: &str) -> Result<String, String> {
+        let guide = self
+            .inner
+            .ctx
+            .guides()
+            .into_iter()
+            .map(|(g, _)| g)
+            .find(|g| g.id == id)
+            .ok_or("가이드를 찾을 수 없습니다")?;
+        let title = format!("가이드: {}", guide.title);
+        Ok(self.spawn(&title, Some(guide)))
+    }
+
+    fn spawn(&self, request: &str, guide: Option<crate::guide::Guide>) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         let job = Job {
             id: id.clone(),
@@ -116,7 +134,10 @@ impl JobManager {
         };
         let request = job.request.clone();
         tokio::spawn(async move {
-            let outcome = run(&jc, &request).await;
+            let outcome = match guide {
+                Some(g) => crate::guide_job::run(&jc, g).await,
+                None => run(&jc, &request).await,
+            };
             jc.finish(outcome);
         });
         id
@@ -396,12 +417,25 @@ impl OutputSink<'_> {
 
 async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
     jc.start_step("interpret", "요청 해석", StepKind::Read);
+    let guides = jc.ctx().guides();
+    // A request for a guide by its topic words: no need to ask the LLM.
+    if let Some(g) = crate::guide::find_for_request(request, &guides) {
+        let i = intent::Interpretation {
+            intent: Intent::Guide {
+                id: g.id.clone(),
+                title: g.title.clone(),
+            },
+            by: "rules",
+        };
+        return finish_interpret(jc, i, "");
+    }
     let mut note = String::new();
     if jc.ctx().settings().use_llm
         && let Ok(cfg) = jc.ctx().llm()
     {
+        let list: Vec<_> = guides.iter().map(|(g, _)| g).collect();
         let r = tokio::select! {
-            r = crate::llm::interpret(&jc.ctx().http, &cfg, request) => Some(r),
+            r = crate::llm::interpret(&jc.ctx().http, &cfg, request, &list) => Some(r),
             _ = jc.cancel.cancelled() => None,
         };
         match r {
@@ -435,8 +469,18 @@ async fn run(jc: &JobCtx, request: &str) -> JobResultT<String> {
         Intent::DevSetup { repo_hint } => crate::setup_job::run(jc, repo_hint).await,
         Intent::ActionsFailures { period } => crate::actions_job::run(jc, period).await,
         Intent::WebTask => crate::browser_job::run(jc, request).await,
+        Intent::Guide { id, .. } => {
+            let guide = jc
+                .ctx()
+                .guides()
+                .into_iter()
+                .map(|(g, _)| g)
+                .find(|g| g.id == id)
+                .ok_or_else(|| JobError::Failed(format!("가이드 {id}를 찾을 수 없습니다")))?;
+            crate::guide_job::run(jc, guide).await
+        }
         Intent::Unsupported => Err(JobError::Failed(
-            "아직 처리할 수 없는 요청입니다. 지금은 ‘개발환경 셋업·빌드’, ‘GitHub Actions 실패 조회’, ‘웹 작업(브라우저)’을 할 수 있습니다.".into(),
+            "아직 처리할 수 없는 요청입니다. 지금은 ‘개발환경 셋업·빌드’, ‘GitHub Actions 실패 조회’, ‘웹 작업(브라우저)’, ‘단계별 가이드’를 할 수 있습니다.".into(),
         )),
     }
 }

@@ -1,0 +1,217 @@
+{
+  "id": "github-pages",
+  "title": "GitHub Pages로 웹사이트 게시하기",
+  "summary": "저장소의 README나 index.html을 무료 웹사이트로 게시해요.",
+  "site": "github.com",
+  "match": [
+    "pages|페이지스|(깃허브|github|깃헙)\\s*페이지|웹\\s*사이트|홈페이지|사이트\\s*(게시|배포|공개)|정적\\s*사이트"
+  ],
+  "start": "https://github.com/",
+  "capture": [
+    {
+      "name": "login",
+      "selector": "meta[name=\"user-login\"]",
+      "attr": "content"
+    },
+    {
+      "url": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)"
+    }
+  ],
+  "steps": [
+    {
+      "title": "저장소를 웹사이트로!",
+      "body": "**GitHub Pages**는 저장소에 있는 파일을 `https://아이디.github.io/저장소/` 주소의 웹사이트로 무료 게시해 주는 기능이에요.\n준비물:\n- **Public** 저장소 (무료 계정 기준)\n- `index.html`이나 `README.md` 파일 (README만 있어도 자동으로 페이지가 만들어져요)\n그럼 시작해 볼까요?"
+    },
+    {
+      "title": "GitHub에 로그인하기",
+      "body": "먼저 GitHub 계정으로 로그인해야 해요.\n오른쪽 위의 **Sign in**을 눌러 로그인하세요. 계정이 없다면 **Sign up**으로 만들 수 있어요.\nEdwin은 비밀번호를 입력하지 않아요. 직접 입력해 주세요.",
+      "tip": "한 번 로그인하면 Edwin 브라우저에 로그인 상태가 남아서, 다음 가이드부터는 이 단계를 건너뛰어요.",
+      "target": [
+        {
+          "selector": "a[href^=\"/login\"]",
+          "text": "Sign in"
+        },
+        {
+          "selector": "a[href^=\"/login\"]"
+        }
+      ],
+      "done": {
+        "present": "meta[name=\"user-login\"][content]:not([content=\"\"])"
+      },
+      "skip": {
+        "present": "meta[name=\"user-login\"][content]:not([content=\"\"])"
+      }
+    },
+    {
+      "title": "저장소 페이지 열기",
+      "body": "이번 가이드를 적용할 **저장소 페이지**로 가 볼게요.\n- 왼쪽의 **Top repositories** 목록에서 저장소 이름을 누르거나\n- 오른쪽 위 프로필 사진 → **Repositories**에서 고르세요.\n저장소 페이지가 열리면 자동으로 다음 단계로 넘어가요.",
+      "tip": "아직 저장소가 없다면 먼저 ‘GitHub 저장소 만들기’ 가이드를 해 보세요.",
+      "done": {
+        "url": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)"
+      },
+      "skip": {
+        "url": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)"
+      }
+    },
+    {
+      "title": "Settings 탭 열기",
+      "body": "**{repo}** 저장소에 왔어요. 위쪽 탭에서 **Settings**(톱니바퀴)를 누르세요.",
+      "tip": "Settings 탭이 안 보이면 창이 좁아서 ‘…’ 메뉴 안에 들어가 있을 수 있어요. 저장소 관리 권한이 있어야 보여요.",
+      "page": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)",
+      "goto": "https://github.com/{owner}/{repo}/settings",
+      "target": [
+        {
+          "selector": "a[data-tab-item=\"settings\"]"
+        },
+        {
+          "selector": "nav[aria-label=\"Repository\"] a[href$=\"/settings\"]"
+        }
+      ],
+      "done": {
+        "url": "/settings/?(?:[?#].*)?$"
+      },
+      "skip": {
+        "url": "/settings/pages"
+      }
+    },
+    {
+      "title": "Pages 메뉴 찾기",
+      "body": "왼쪽 메뉴를 아래로 내려 **Code and automation** 묶음의 **Pages**를 누르세요.",
+      "page": "/settings",
+      "goto": "https://github.com/{owner}/{repo}/settings/pages",
+      "target": [
+        {
+          "selector": "nav[aria-label=\"General settings\"] a[href$=\"/settings/pages\"]"
+        },
+        {
+          "selector": "a[href$=\"/settings/pages\"]"
+        }
+      ],
+      "done": {
+        "url": "/settings/pages"
+      }
+    },
+    {
+      "title": "게시 방식 고르기",
+      "body": "**Build and deployment → Source** 버튼을 눌러 **Deploy from a branch**를 고르세요.\n브랜치에 있는 파일을 그대로 게시하는 가장 쉬운 방법이에요.",
+      "tip": "**GitHub Actions**를 고르면 빌드가 필요한 사이트(React, Next.js 등)를 워크플로로 배포할 수 있어요. 처음엔 Deploy from a branch로 충분해요.",
+      "page": "/settings/pages",
+      "goto": "https://github.com/{owner}/{repo}/settings/pages",
+      "target": [
+        {
+          "selector": "button[aria-labelledby=\"pages-source-label pages-source-value\"]"
+        },
+        {
+          "selector": "#pages-source-value"
+        }
+      ],
+      "skip": {
+        "text": "Your site is live"
+      }
+    },
+    {
+      "title": "게시할 브랜치 고르기",
+      "body": "**Branch** 아래의 **None** 버튼을 눌러 `main`을 고르세요.\n브랜치를 고르면 자동으로 다음으로 넘어가요.",
+      "page": "/settings/pages",
+      "goto": "https://github.com/{owner}/{repo}/settings/pages",
+      "target": [
+        {
+          "selector": "#pages_select_branch-button"
+        }
+      ],
+      "done": {
+        "exists": [
+          {
+            "selector": "#pages_select_branch-button"
+          }
+        ],
+        "not": {
+          "exists": [
+            {
+              "selector": "#pages_select_branch-button",
+              "text": "None"
+            }
+          ]
+        }
+      },
+      "skip": {
+        "text": "Your site is live"
+      }
+    },
+    {
+      "title": "폴더 확인하기",
+      "body": "옆의 폴더 버튼은 **/ (root)** 그대로 두세요. 저장소 맨 위의 파일을 게시한다는 뜻이에요.\n문서를 `docs` 폴더에 따로 모아 둔 경우에만 **/docs**를 골라요.",
+      "page": "/settings/pages",
+      "goto": "https://github.com/{owner}/{repo}/settings/pages",
+      "target": [
+        {
+          "selector": "#pages_select_dir-button"
+        }
+      ],
+      "skip": {
+        "text": "Your site is live"
+      }
+    },
+    {
+      "title": "저장하기",
+      "body": "**Save** 버튼을 누르면 GitHub가 사이트를 만들기 시작해요.",
+      "page": "/settings/pages",
+      "goto": "https://github.com/{owner}/{repo}/settings/pages",
+      "target": [
+        {
+          "selector": "form[action$=\"/settings/pages/source\"] button.btn"
+        },
+        {
+          "selector": "button",
+          "text": "Save"
+        }
+      ],
+      "done": {
+        "any": [
+          {
+            "text": "source saved"
+          },
+          {
+            "text": "currently being built"
+          },
+          {
+            "text": "Your site is live"
+          }
+        ]
+      },
+      "skip": {
+        "text": "Your site is live"
+      }
+    },
+    {
+      "title": "게시될 때까지 기다리기",
+      "body": "GitHub가 사이트를 만드는 중이에요. 보통 **1~2분** 걸려요.\n잠시 뒤 **F5**로 새로고침해서 위쪽에 **Your site is live at …**이 보이면 완성이에요. 보이면 자동으로 넘어가요.",
+      "tip": "진행 상황은 **Actions** 탭의 ‘pages build and deployment’에서도 볼 수 있어요.",
+      "page": "/settings/pages",
+      "goto": "https://github.com/{owner}/{repo}/settings/pages",
+      "done": {
+        "text": "Your site is live"
+      }
+    },
+    {
+      "title": "내 사이트 열어 보기",
+      "body": "**Visit site**를 누르면 새 탭에서 사이트가 열려요.\n주소: `https://{owner}.github.io/{repo}/`",
+      "tip": "사이트 내용을 바꾸려면 저장소의 `index.html`이나 `README.md`를 고치면 돼요. 몇 분 뒤 자동으로 다시 게시돼요.",
+      "page": "/settings/pages",
+      "goto": "https://github.com/{owner}/{repo}/settings/pages",
+      "target": [
+        {
+          "selector": ".Layout-main .Box a.btn[target=_blank]"
+        },
+        {
+          "selector": "a",
+          "text": "Visit site"
+        }
+      ]
+    },
+    {
+      "title": "퀘스트 완료!",
+      "body": "웹사이트를 게시했어요. 🎉\n이제 이 주소를 팀에 공유해 보세요: `https://{owner}.github.io/{repo}/`"
+    }
+  ]
+}

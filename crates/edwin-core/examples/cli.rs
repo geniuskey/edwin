@@ -261,6 +261,12 @@ async fn main() {
                         }
                     }
                 }
+                Some(JobResult::Guide(r)) => {
+                    println!(
+                        "{} · {}/{} 단계 완료 · 건너뜀 {}",
+                        r.title, r.completed, r.total, r.skipped
+                    );
+                }
                 Some(JobResult::Browser(r)) => {
                     println!(
                         "{} · 요청 {}회 · 동작 {}회 · 사이트 {:?} · 토큰 입력 {} (캐시 {}) / 출력 {}",

@@ -22,6 +22,11 @@ pub enum Intent {
     },
     /// Do something on websites in Edwin's browser; the request is the goal.
     WebTask,
+    /// Teach the user step by step on the real site (a guided tour).
+    Guide {
+        id: String,
+        title: String,
+    },
     Unsupported,
 }
 
@@ -40,6 +45,9 @@ impl Intent {
                 period.label()
             ),
             Self::WebTask => "Edwin 전용 브라우저에서 요청한 웹 작업을 합니다".into(),
+            Self::Guide { title, .. } => {
+                format!("Edwin 브라우저에서 ‘{title}’ 가이드를 한 단계씩 안내합니다")
+            }
             Self::Unsupported => "지원하지 않는 요청".into(),
         }
     }

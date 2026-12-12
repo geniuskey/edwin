@@ -161,6 +161,34 @@ async fn submit_request(state: tauri::State<'_, AppState>, text: String) -> Resu
     Ok(state.jobs.submit(&text))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GuideList {
+    guides: Vec<edwin_core::guide::GuideInfo>,
+    /// Guide files that could not be read.
+    errors: Vec<String>,
+    dir: Option<String>,
+}
+
+#[tauri::command]
+fn list_guides(state: tauri::State<'_, AppState>) -> GuideList {
+    let ctx = state.jobs.context();
+    if let Some(d) = &ctx.guides_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let (guides, errors) = edwin_core::guide::catalog(ctx.guides_dir.as_deref());
+    GuideList {
+        guides: guides.iter().map(|(g, b)| g.info(*b)).collect(),
+        errors,
+        dir: ctx.guides_dir.as_ref().map(|d| d.display().to_string()),
+    }
+}
+
+#[tauri::command]
+async fn start_guide(state: tauri::State<'_, AppState>, id: String) -> Result<String, String> {
+    state.jobs.submit_guide(&id)
+}
+
 #[tauri::command]
 fn list_jobs(state: tauri::State<'_, AppState>) -> Vec<Job> {
     state.jobs.list()
@@ -481,7 +509,8 @@ pub fn run() {
                     Arc::new(KeyringStore),
                     log_dir,
                 )
-                .with_browser_profile(browser_profile),
+                .with_browser_profile(browser_profile)
+                .with_guides_dir(config_dir.join("guides")),
             );
             let jobs = JobManager::new(
                 ctx,
@@ -531,6 +560,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             submit_request,
+            list_guides,
+            start_guide,
             list_jobs,
             respond,
             cancel_job,

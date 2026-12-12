@@ -1,0 +1,191 @@
+{
+  "id": "github-new-repo",
+  "title": "GitHub 저장소 만들기",
+  "summary": "새 저장소(repository)를 만들고 README로 첫 화면을 꾸며요.",
+  "site": "github.com",
+  "match": [
+    "저장소|레포|리포|repo",
+    "만들|만드|생성|새로|create|new"
+  ],
+  "start": "https://github.com/",
+  "capture": [
+    {
+      "name": "login",
+      "selector": "meta[name=\"user-login\"]",
+      "attr": "content"
+    },
+    {
+      "url": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)"
+    }
+  ],
+  "steps": [
+    {
+      "title": "첫 저장소를 만들어 볼까요?",
+      "body": "안녕하세요, Edwin이에요! 지금부터 GitHub에 **저장소(repository)**를 만드는 방법을 한 단계씩 알려 드릴게요.\n저장소는 프로젝트의 파일과 변경 기록을 담는 **폴더**예요. 웹사이트(Pages)나 자동화(Actions)도 모두 저장소에서 시작해요.\n제가 노란 테두리로 가리키는 곳을 직접 눌러 보세요. 잘하면 자동으로 다음 단계로 넘어가요.",
+      "tip": "이 말풍선은 ▁ 버튼으로 접을 수 있어요. 언제든 ✕로 끝낼 수 있어요."
+    },
+    {
+      "title": "GitHub에 로그인하기",
+      "body": "먼저 GitHub 계정으로 로그인해야 해요.\n오른쪽 위의 **Sign in**을 눌러 로그인하세요. 계정이 없다면 **Sign up**으로 만들 수 있어요.\nEdwin은 비밀번호를 입력하지 않아요. 직접 입력해 주세요.",
+      "tip": "한 번 로그인하면 Edwin 브라우저에 로그인 상태가 남아서, 다음 가이드부터는 이 단계를 건너뛰어요.",
+      "target": [
+        {
+          "selector": "a[href^=\"/login\"]",
+          "text": "Sign in"
+        },
+        {
+          "selector": "a[href^=\"/login\"]"
+        }
+      ],
+      "done": {
+        "present": "meta[name=\"user-login\"][content]:not([content=\"\"])"
+      },
+      "skip": {
+        "present": "meta[name=\"user-login\"][content]:not([content=\"\"])"
+      }
+    },
+    {
+      "title": "새 저장소 만들기 화면 열기",
+      "body": "오른쪽 위의 **＋** 버튼을 누르고, 펼쳐진 메뉴에서 **New repository**를 고르세요.\n새 저장소를 만드는 화면이 열리면 자동으로 다음 단계로 넘어가요.",
+      "tip": "주소창에 `github.com/new`를 입력해도 같은 화면이 열려요.",
+      "target": [
+        {
+          "selector": "a[href=\"/new\"]"
+        },
+        {
+          "selector": "button[data-telemetry-action=\"global.create_menu.open_menu\"]"
+        },
+        {
+          "selector": "button[aria-labelledby^=\"global-create-menu\"]"
+        }
+      ],
+      "goto": "https://github.com/new",
+      "done": {
+        "url": "^https://github\\.com/new/?(?:[?#].*)?$"
+      }
+    },
+    {
+      "title": "저장소 이름 정하기",
+      "body": "**Repository name** 칸에 저장소 이름을 입력하세요.\n- 영문, 숫자, `-`, `_`, `.`만 쓸 수 있어요.\n- 띄어쓰기 대신 `-`를 쓰는 게 보통이에요. 예: `my-first-repo`\n이름 옆에 초록 체크가 보이면 쓸 수 있는 이름이에요. 다 입력했으면 **다음**을 누르세요.",
+      "page": "^https://github\\.com/new",
+      "goto": "https://github.com/new",
+      "target": [
+        {
+          "selector": "#repository-name-input"
+        },
+        {
+          "selector": "input[aria-label*=\"Repository name\"]"
+        }
+      ]
+    },
+    {
+      "title": "설명 적기 (선택)",
+      "body": "**Description**에는 이 저장소가 무엇인지 한 줄로 적어요. 비워 둬도 괜찮아요.\n예: `팀 회의록을 모아 두는 저장소`",
+      "page": "^https://github\\.com/new",
+      "goto": "https://github.com/new",
+      "target": [
+        {
+          "selector": "input[name=\"Description\"]"
+        },
+        {
+          "selector": "input",
+          "text": "Description"
+        }
+      ]
+    },
+    {
+      "title": "공개 범위 고르기",
+      "body": "이 버튼으로 누가 저장소를 볼 수 있는지 정해요.\n- **Public**: 누구나 볼 수 있어요 (수정은 나만).\n- **Private**: 나와 초대한 사람만 볼 수 있어요.\n잘 모르겠으면 **Private**로 시작하고 나중에 Settings에서 바꿀 수 있어요.",
+      "tip": "무료 계정에서 GitHub Pages로 웹사이트를 게시하려면 **Public**이어야 해요.",
+      "page": "^https://github\\.com/new",
+      "goto": "https://github.com/new",
+      "target": [
+        {
+          "selector": "#visibility-anchor-button"
+        },
+        {
+          "selector": "button[aria-label^=\"Choose visibility\"]"
+        }
+      ]
+    },
+    {
+      "title": "README 추가하기",
+      "body": "**Add README** 스위치를 켜 주세요.\nREADME는 저장소 첫 화면에 보이는 소개 글이에요. 처음부터 파일이 하나 있어야 Pages나 Actions도 바로 쓸 수 있어요.\n스위치를 켜면 자동으로 다음으로 넘어가요.",
+      "page": "^https://github\\.com/new",
+      "goto": "https://github.com/new",
+      "target": [
+        {
+          "selector": "button[aria-labelledby=\"add-readme\"]"
+        },
+        {
+          "selector": "button[aria-pressed]",
+          "text": "README"
+        }
+      ],
+      "done": {
+        "checked": [
+          {
+            "selector": "button[aria-labelledby=\"add-readme\"]"
+          }
+        ]
+      },
+      "skip": {
+        "checked": [
+          {
+            "selector": "button[aria-labelledby=\"add-readme\"]"
+          }
+        ]
+      }
+    },
+    {
+      "title": ".gitignore와 라이선스 (선택)",
+      "body": "- **.gitignore**: Git이 무시할 파일 목록이에요. 쓰는 언어(Node, Python 등)를 고르면 빌드 결과물 같은 파일을 알아서 빼 줘요.\n- **License**: 다른 사람이 코드를 어떻게 써도 되는지 정해요. 사내·개인용이면 비워 둬도 돼요.\n둘 다 나중에 추가할 수 있어요. 고민되면 그냥 **다음**을 누르세요.",
+      "page": "^https://github\\.com/new",
+      "goto": "https://github.com/new",
+      "target": [
+        {
+          "selector": "button[aria-labelledby^=\"add-gitignore\"]"
+        },
+        {
+          "selector": "#add-gitignore"
+        }
+      ]
+    },
+    {
+      "title": "저장소 만들기!",
+      "body": "준비 끝! 맨 아래 **Create repository** 버튼을 눌러 저장소를 만드세요.\n저장소 페이지가 열리면 자동으로 다음 단계로 넘어가요.",
+      "page": "^https://github\\.com/new",
+      "goto": "https://github.com/new",
+      "target": [
+        {
+          "selector": "main button[type=submit]",
+          "text": "Create repository"
+        },
+        {
+          "selector": "button",
+          "text": "Create repository"
+        }
+      ],
+      "done": {
+        "url": "^https://github\\.com/[^/]+/[^/?#]+/?(?:[?#].*)?$",
+        "not": {
+          "url": "^https://github\\.com/(?:new|settings|orgs)(?:[/?#]|$)"
+        }
+      }
+    },
+    {
+      "title": "내 저장소 둘러보기",
+      "body": "**{owner}/{repo}** 저장소가 생겼어요! 위쪽 탭을 알아 둘까요?\n- **Code**: 파일과 README\n- **Issues**: 할 일·버그 기록\n- **Pull requests**: 변경 검토\n- **Actions**: 자동화 (빌드, 테스트, 배포)\n- **Settings**: 이름, 공개 범위, Pages 같은 설정",
+      "page": "^https://github\\.com/(?!(?:new|settings|orgs|login|logout|signup|session|sessions|notifications|explore|marketplace|pulls|issues|codespaces|sponsors|topics|trending|features|about|pricing|search|organizations|users|apps|dashboard|account|copilot|enterprise|collections|events)(?:[/?#]|$))(?<owner>[A-Za-z0-9-]+)/(?<repo>[A-Za-z0-9._-]+)(?:[/?#]|$)",
+      "target": [
+        {
+          "selector": "nav[aria-label=\"Repository\"]"
+        }
+      ]
+    },
+    {
+      "title": "퀘스트 완료!",
+      "body": "첫 저장소를 만들었어요. 🎉\n주소: `https://github.com/{owner}/{repo}`\n다음 퀘스트로 **GitHub Pages로 웹사이트 게시하기**나 **GitHub Actions 첫 워크플로 만들기**에 도전해 보세요."
+    }
+  ]
+}

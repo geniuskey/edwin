@@ -7,6 +7,8 @@ pub mod browser;
 mod browser_job;
 pub mod context;
 pub mod github;
+pub mod guide;
+mod guide_job;
 pub mod intent;
 pub mod jobs;
 pub mod llm;

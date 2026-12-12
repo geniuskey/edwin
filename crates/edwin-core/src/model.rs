@@ -260,11 +260,25 @@ pub struct BrowserReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideReport {
+    pub guide_id: String,
+    pub title: String,
+    pub total: usize,
+    /// Steps the user did (or confirmed).
+    pub completed: usize,
+    pub skipped: usize,
+    /// Reached the last step.
+    pub finished: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum JobResult {
     Setup(SetupReport),
     ActionsFailures(FailuresReport),
     Browser(BrowserReport),
+    Guide(GuideReport),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -37,6 +37,15 @@ Edwin은 Windows 어디에서든 단축키로 불러, 자연어로 웹 작업과
 - 모델이 사용자만 정할 수 있는 것을 물으면 그 자리에서 답할 수 있습니다. 끝나면 결과 요약, 방문한 사이트, 요청 횟수와 토큰 사용량을 보여 줍니다.
 - 웹 작업은 한 번에 하나씩 실행합니다. 다른 웹 작업이 있으면 끝날 때까지 기다립니다.
 
+**단계별 가이드(튜토리얼)**: `GitHub에 저장소 만드는 법 알려줘`, `GitHub Pages 설정하는 방법`, 또는 입력창 아래 가이드 목록에서 선택
+
+- 게임 튜토리얼처럼 실제 사이트 위에서 한 단계씩 안내합니다. Edwin 브라우저를 열고, 눌러야 할 곳을 노란 테두리로 강조하고, 말풍선으로 설명합니다. 사용자가 직접 해 보면 조건(주소 이동, 입력, 스위치 켜기, 문구 표시)을 확인해 다음 단계로 넘어가고, 설명만 있는 단계는 ‘다음’을 누릅니다. 이전·건너뛰기·접기·끝내기를 할 수 있고, 다른 페이지에 있으면 ‘그 페이지로 이동’을 제안합니다.
+- Edwin은 클릭이나 입력을 대신하지 않습니다. 진행 상황은 입력창의 작업 단계 목록에도 표시됩니다.
+- 기본 가이드: GitHub 저장소 만들기, GitHub Pages로 웹사이트 게시하기, GitHub Actions 첫 워크플로 만들기.
+- 가이드는 JSON 데이터입니다(`crates/edwin-core/src/guide/*.json` 참고). 설정 폴더의 `guides` 폴더(입력창의 ‘가이드 폴더’)에 `*.json`을 넣으면 목록에 추가되고, 같은 `id`면 기본 가이드를 대신합니다. 사내 사이트 가이드도 같은 방식으로 만듭니다.
+  - 가이드: `id`, `title`, `summary`, `site`, `start`(첫 페이지), `match`(요청에 모두 맞아야 하는 정규식), `capture`(페이지에서 읽어 `{이름}`으로 쓸 값: `selector`+`attr`, 또는 URL 정규식의 이름 있는 그룹), `steps`.
+  - 단계: `title`, `body`(`**굵게**`, `` `코드` ``, `- ` 목록), `tip`, `code`(복사 버튼), `page`(진행할 URL 정규식), `goto`(이동할 주소), `target`(강조할 요소: `selector`와 `text`, 배열이면 차례로 시도), `done`·`skip`(조건: `url`, `exists`, `filled`, `checked`, `present`, `text`, `any`, `not`).
+
 ### 계정과 키
 
 - **GitHub**: 이 순서로 찾습니다. ① 설정에서 넣은 토큰(Windows 자격 증명 관리자에 보관) ② 환경 변수 `GITHUB_TOKEN`/`GH_TOKEN` ③ GitHub CLI 로그인(`gh auth login`). 클래식 토큰은 `repo` 권한, 세분화된 토큰은 Actions·Metadata 읽기 권한이 필요합니다. GitHub Enterprise Server는 설정에서 API 주소를 `https://호스트/api/v3`로 바꿉니다.
@@ -80,6 +89,8 @@ crates/edwin-core/   작업 엔진 (Tauri와 무관, 단독 테스트 가능)
                      페이지 읽기(page.js), 키 입력, 함수 도구 정의(tools.rs),
                      확인이 필요한 동작 판별
   browser_job.rs     웹 작업 (LLM 에이전트 루프, 확인 게이트)
+  guide/             단계별 가이드: 정의(JSON)와 페이지 오버레이(overlay.js)
+  guide_job.rs       가이드 진행 (단계 확인, 이동, 완료 판정)
 src-tauri/           트레이, 전역 단축키, 입력창, 알림, 명령
 ui/                  입력창 화면
 ```
