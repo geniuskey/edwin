@@ -523,6 +523,13 @@ function toastOk(msg) {
   setTimeout(() => el.remove(), 3000);
 }
 
+let warmedAt = 0;
+input.addEventListener("input", () => {
+  if (!input.value.trim() || Date.now() - warmedAt < 60000) return;
+  warmedAt = Date.now();
+  invoke("warm_browser").catch(() => {});
+});
+
 input.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.isComposing) {
     e.preventDefault();

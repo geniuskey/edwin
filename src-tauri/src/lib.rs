@@ -390,6 +390,14 @@ async fn open_browser(state: tauri::State<'_, AppState>) -> Result<String, Strin
     }
 }
 
+/// Start the browser in the background while the user types a request.
+#[tauri::command]
+async fn warm_browser(state: tauri::State<'_, AppState>) -> Result<(), ()> {
+    let ctx = state.jobs.context().clone();
+    let _ = ctx.browser.warm(&ctx.settings().browser).await;
+    Ok(())
+}
+
 #[tauri::command]
 fn hide_window(app: AppHandle) {
     hide_launcher(&app);
@@ -575,6 +583,7 @@ pub fn run() {
             llm_test,
             llm_models,
             open_browser,
+            warm_browser,
             hide_window,
             set_pinned,
             pick_folder,

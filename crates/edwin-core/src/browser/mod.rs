@@ -76,6 +76,48 @@ pub fn find_executable(preference: &str) -> Option<PathBuf> {
     order.into_iter().find(|p| p.exists())
 }
 
+/// Proxy flags from the Windows Internet Settings, given explicitly so the
+/// browser skips proxy auto-detection (WPAD), which holds a new profile's
+/// first navigation for 20-30 seconds.
+fn proxy_args() -> Vec<String> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args([
+        "query",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = cmd.output() else {
+        return vec![];
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = |name: &str| {
+        text.lines().find_map(|l| {
+            let mut parts = l.split_whitespace();
+            (parts.next()? == name).then(|| parts.nth(1).unwrap_or_default().trim().to_string())
+        })
+    };
+    if let Some(pac) = value("AutoConfigURL").filter(|v| !v.is_empty()) {
+        return vec![format!("--proxy-pac-url={pac}")];
+    }
+    if value("ProxyEnable").as_deref() == Some("0x1")
+        && let Some(server) = value("ProxyServer").filter(|v| !v.is_empty())
+    {
+        let mut args = vec![format!("--proxy-server={server}")];
+        if let Some(bypass) = value("ProxyOverride").filter(|v| !v.is_empty()) {
+            args.push(format!("--proxy-bypass-list={bypass}"));
+        }
+        return args;
+    }
+    vec!["--no-proxy-server".into()]
+}
+
 fn read_port_file(profile: &Path) -> Option<String> {
     let text = std::fs::read_to_string(profile.join("DevToolsActivePort")).ok()?;
     let mut lines = text.lines();
@@ -200,9 +242,7 @@ impl Browser {
         // A browser left running on this profile (Edwin restarted): reuse it.
         if let Some(ws) = read_port_file(profile) {
             if let Ok(cdp) = Cdp::connect(&ws).await {
-                let mut b = Self::new(None, cdp, executable);
-                b.sync_tabs().await?;
-                return Ok(b);
+                return Ok(Self::new(None, cdp, executable));
             }
             let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
         }
@@ -220,7 +260,10 @@ impl Browser {
             .arg("--disable-renderer-backgrounding")
             .arg("--disable-background-timer-throttling")
             .arg(format!("--window-size={},{}", WINDOW.0, WINDOW.1))
-            .arg("about:blank")
+            .args(proxy_args())
+            // No window until a job needs a tab: launching early must not
+            // take focus from the launcher.
+            .arg("--no-startup-window")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -237,9 +280,7 @@ impl Browser {
         }
         let ws = ws.ok_or_else(|| anyhow!("브라우저가 디버깅 포트를 열지 않았습니다. 같은 프로필의 브라우저 창을 모두 닫고 다시 시도하세요."))?;
         let cdp = Cdp::connect(&ws).await?;
-        let mut b = Self::new(Some(child), cdp, executable);
-        b.sync_tabs().await?;
-        Ok(b)
+        Ok(Self::new(Some(child), cdp, executable))
     }
 
     fn new(child: Option<Child>, cdp: Cdp, executable: &Path) -> Self {
@@ -1426,7 +1467,16 @@ impl BrowserManager {
     ) -> Result<tokio::sync::MutexGuard<'_, Option<Browser>>> {
         let mut guard = self.slot.lock().await;
         Self::ensure(&mut guard, preference, &self.profile).await?;
+        guard.as_mut().unwrap().sync_tabs().await?;
         Ok(guard)
+    }
+
+    /// Start the browser without a window ahead of a likely web task.
+    pub async fn warm(&self, preference: &str) -> Result<()> {
+        if let Some(mut guard) = self.try_acquire() {
+            Self::ensure(&mut guard, preference, &self.profile).await?;
+        }
+        Ok(())
     }
 
     pub fn try_acquire(&self) -> Option<tokio::sync::MutexGuard<'_, Option<Browser>>> {
