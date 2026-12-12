@@ -1,0 +1,582 @@
+// Edwin launcher UI. Talks to the Rust side through Tauri commands and the
+// "job-updated" event; all state lives in the backend, this file only renders.
+"use strict";
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const $ = (sel) => document.querySelector(sel);
+const jobsEl = $("#jobs");
+const input = $("#request");
+
+const state = {
+  jobs: new Map(), // id -> job
+  order: [], // newest first
+  expanded: null, // job id shown open
+  // UI-only choices that must survive re-renders.
+  repoChoice: {}, // jobId -> path
+  approvals: {}, // jobId -> Set(changeId)
+  openOutputs: new Set(), // `${jobId}/${stepId}`
+  history: JSON.parse(localStorage.getItem("history") || "[]"),
+  historyPos: -1,
+};
+
+// ---- helpers --------------------------------------------------------------
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+const STATUS = {
+  planning: "확인 중",
+  needsInput: "선택 필요",
+  awaitingApproval: "승인 대기",
+  running: "진행 중",
+  succeeded: "완료",
+  failed: "실패",
+  cancelled: "취소됨",
+};
+const STEP_ICON = { pending: "○", running: "●", done: "✓", failed: "✕", skipped: "–", cancelled: "■" };
+const STEP_KIND = { read: "조회", change: "변경", build: "빌드" };
+const TOOL_STATE = { ok: "충족", missing: "없음", outdated: "버전 부족", unknown: "확인 불가" };
+
+const fmtTime = (iso) =>
+  new Intl.DateTimeFormat("ko-KR", { month: "numeric", day: "numeric", weekday: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(iso));
+const isActive = (j) => !["succeeded", "failed", "cancelled"].includes(j.status);
+
+async function call(cmd, args) {
+  try {
+    return await invoke(cmd, args);
+  } catch (e) {
+    toast(String(e));
+    throw e;
+  }
+}
+
+function toast(msg) {
+  const el = document.createElement("div");
+  el.className = "card failure";
+  el.textContent = msg;
+  jobsEl.prepend(el);
+  setTimeout(() => el.remove(), 6000);
+}
+
+// ---- rendering ------------------------------------------------------------
+
+function renderAll() {
+  $("#examples").hidden = state.order.length > 0 || !$("#settings").hidden;
+  const existing = new Map([...jobsEl.querySelectorAll(".job")].map((el) => [el.dataset.id, el]));
+  for (const [id, el] of existing) if (!state.jobs.has(id)) el.remove();
+  let prev = null;
+  for (const id of state.order) {
+    let el = existing.get(id);
+    if (!el) {
+      el = document.createElement("article");
+      el.className = "job";
+      el.dataset.id = id;
+      renderJob(el, state.jobs.get(id));
+    }
+    if (prev ? prev.nextSibling !== el : jobsEl.firstChild !== el) {
+      prev ? prev.after(el) : jobsEl.prepend(el);
+    }
+    prev = el;
+  }
+}
+
+function renderJobById(id) {
+  const el = jobsEl.querySelector(`.job[data-id="${CSS.escape(id)}"]`);
+  if (el) renderJob(el, state.jobs.get(id));
+  else renderAll();
+}
+
+function renderJob(el, job) {
+  const open = state.expanded === job.id;
+  // Keep output panes scrolled to the bottom unless the user scrolled up.
+  const pinnedScroll = new Map();
+  el.querySelectorAll("pre.out").forEach((pre) => {
+    pinnedScroll.set(pre.dataset.key, pre.scrollHeight - pre.scrollTop - pre.clientHeight < 20 ? null : pre.scrollTop);
+  });
+  el.innerHTML = `
+    <div class="job-head" data-action="toggle">
+      <span class="badge ${job.status}">${STATUS[job.status]}</span>
+      <span class="job-title" title="${esc(job.request)}">${esc(job.request)}</span>
+      <span class="job-time">${fmtTime(job.createdAt)}</span>
+    </div>
+    ${open ? `<div class="job-body">${jobBody(job)}</div>` : ""}`;
+  el.querySelectorAll("pre.out").forEach((pre) => {
+    const saved = pinnedScroll.get(pre.dataset.key);
+    pre.scrollTop = saved == null ? pre.scrollHeight : saved;
+  });
+}
+
+function jobBody(job) {
+  return `
+    <dl class="meta">
+      <dt>할 일</dt><dd>${esc(job.task)}</dd>
+      <dt>실행 대상</dt><dd>${esc(job.target || "확인 중")}</dd>
+      <dt>해석</dt><dd>${job.interpretedBy === "claude" ? "Claude" : "내장 규칙"}</dd>
+    </dl>
+    ${job.prompt ? promptCard(job) : ""}
+    ${outcomeCard(job)}
+    <ol class="steps">${job.steps.map((s) => stepItem(job, s)).join("")}</ol>
+    ${resultSection(job)}
+    <div class="actions" style="display:flex;gap:8px;margin-top:8px">
+      ${isActive(job) ? `<button class="btn danger" data-action="cancel">작업 취소</button>` : ""}
+    </div>`;
+}
+
+function stepItem(job, s) {
+  const key = `${job.id}/${s.id}`;
+  const hasOut = s.output || s.command;
+  return `
+    <li class="step">
+      <div class="step-line">
+        <span class="step-icon ${s.status}">${STEP_ICON[s.status]}</span>
+        <span class="step-title">${esc(s.title)}</span>
+        <span class="step-kind">${STEP_KIND[s.kind]}</span>
+      </div>
+      ${s.detail ? `<div class="step-detail">${esc(s.detail)}</div>` : ""}
+      ${
+        hasOut
+          ? `<details data-key="${esc(key)}" ${state.openOutputs.has(key) || s.status === "failed" ? "open" : ""}>
+              <summary>${s.command ? `<code>${esc(s.command)}</code>` : "출력"}</summary>
+              ${s.output ? `<pre class="out" data-key="${esc(key)}">${esc(s.output)}</pre>` : ""}
+              ${s.logPath ? `<button class="link" data-action="open-path" data-path="${esc(s.logPath)}">전체 로그 열기</button>` : ""}
+            </details>`
+          : ""
+      }
+    </li>`;
+}
+
+function promptCard(job) {
+  const p = job.prompt;
+  if (p.type === "selectRepo") {
+    const chosen = state.repoChoice[job.id] ?? p.candidates[0]?.path;
+    return `
+      <div class="card attention">
+        <h4>${esc(p.message)}</h4>
+        ${p.candidates
+          .map(
+            (c) => `
+          <label class="option">
+            <input type="radio" name="repo-${job.id}" value="${esc(c.path)}" ${c.path === chosen ? "checked" : ""} data-action="pick-repo" />
+            <span><strong>${esc(c.name)}</strong> <span class="tag">${esc(c.reason)}</span>
+              <div class="sub">${esc(c.path)}${c.remote ? ` · ${esc(c.remote)}` : ""}</div></span>
+          </label>`,
+          )
+          .join("")}
+        <div class="actions">
+          ${p.candidates.length ? `<button class="btn primary" data-action="confirm-repo">이 저장소로 진행</button>` : ""}
+          <button class="btn" data-action="browse-repo">폴더 직접 선택…</button>
+          <button class="btn ghost" data-action="cancel">취소</button>
+        </div>
+      </div>`;
+  }
+  if (p.type === "approve") {
+    if (!state.approvals[job.id]) state.approvals[job.id] = new Set(p.changes.filter((c) => c.automatic).map((c) => c.id));
+    const sel = state.approvals[job.id];
+    return `
+      <div class="card attention">
+        <h4>${esc(p.message)}</h4>
+        ${p.changes
+          .map(
+            (c) => `
+          <label class="option ${c.automatic ? "" : "disabled"}">
+            <input type="checkbox" value="${esc(c.id)}" data-action="toggle-change" ${sel.has(c.id) ? "checked" : ""} ${c.automatic ? "" : "disabled"} />
+            <span><span class="tag">${esc(c.action)}</span><strong>${esc(c.target)}</strong>
+              <div class="sub">${esc(c.description)}</div>
+              ${c.automatic ? "" : `<div class="sub">자동으로 처리할 수 없어 안내만 합니다.</div>`}
+              ${c.commands.length ? `<div class="cmds">${c.commands.map((x) => `<code>${esc(x)}</code>`).join("")}</div>` : ""}
+            </span>
+          </label>`,
+          )
+          .join("")}
+        <div class="actions">
+          <button class="btn primary" data-action="approve">선택한 항목 승인하고 진행</button>
+          <button class="btn ghost" data-action="decline">승인하지 않음</button>
+        </div>
+      </div>`;
+  }
+  if (p.type === "connectGitHub") {
+    return `
+      <div class="card attention">
+        <h4>${esc(p.message)}</h4>
+        <div class="row">
+          <input type="password" id="token-${job.id}" placeholder="개인 액세스 토큰 (ghp_… 또는 github_pat_…)" />
+          <button class="btn primary" data-action="connect-github">연결하고 계속</button>
+        </div>
+        <p class="hint">GitHub CLI를 쓴다면 터미널에서 <code>gh auth login</code> 후 ‘다시 시도’를 누르세요.
+          토큰 권한: 클래식은 <code>repo</code>, 세분화된 토큰은 Actions·Metadata 읽기.</p>
+        <div class="actions">
+          <button class="btn" data-action="retry">다시 시도</button>
+          <button class="btn ghost" data-action="cancel">취소</button>
+        </div>
+      </div>`;
+  }
+  return "";
+}
+
+/// Completion / failure / cancellation summary.
+function outcomeCard(job) {
+  if (isActive(job)) return "";
+  const done = job.steps.filter((s) => s.status === "done");
+  const broken = job.steps.filter((s) => s.status === "failed" || s.status === "cancelled");
+  const skipped = job.steps.filter((s) => s.status === "skipped");
+  const changes = job.appliedChanges;
+  const cls = job.status === "succeeded" ? "success" : job.status === "failed" ? "failure" : "";
+  const list = (items) => `<ul>${items.map((x) => `<li>${x}</li>`).join("")}</ul>`;
+  const changesHtml = changes.length
+    ? list(changes.map((c) => `${esc(c.description)} <span class="muted">(${esc(c.target)})</span>`))
+    : `<p class="muted" style="margin:2px 0">${job.steps.every((s) => s.kind === "read") ? "없음 (조회만 했습니다)" : "없음"}</p>`;
+  if (job.status === "succeeded") {
+    return `<div class="card success"><h4>✓ ${esc(job.summary)}</h4>
+      <div class="summary-lists"><div><h5>적용된 변경</h5>${changesHtml}</div></div></div>`;
+  }
+  return `
+    <div class="card ${cls}">
+      <h4>${job.status === "failed" ? "✕" : "■"} ${esc(job.summary)}</h4>
+      <div class="summary-lists">
+        <div><h5>완료된 단계</h5>${done.length ? list(done.map((s) => esc(s.title))) : `<p class="muted" style="margin:2px 0">없음</p>`}</div>
+        <div><h5>${job.status === "failed" ? "실패한 단계" : "중단된 단계"}</h5>${
+          broken.length ? list(broken.map((s) => `${esc(s.title)}${s.detail ? ` — ${esc(s.detail)}` : ""}`)) : `<p class="muted" style="margin:2px 0">없음</p>`
+        }</div>
+        ${skipped.length ? `<div><h5>실행하지 않은 단계</h5>${list(skipped.map((s) => esc(s.title)))}</div>` : ""}
+        <div><h5>이미 적용된 변경</h5>${changesHtml}</div>
+      </div>
+    </div>`;
+}
+
+function resultSection(job) {
+  const r = job.result;
+  if (!r) return "";
+  if (r.type === "setup") {
+    const rows = r.tools
+      .map(
+        (t) => `<tr>
+          <td>${esc(t.name)}</td>
+          <td>${esc(t.required || "아무 버전")}</td>
+          <td>${esc(t.found || "—")}</td>
+          <td class="state-${t.state}">${TOOL_STATE[t.state]}</td>
+          <td class="muted">${esc(t.sources.join(", "))}</td>
+        </tr>`,
+      )
+      .join("");
+    const b = r.build;
+    const build = !b
+      ? ""
+      : b.success
+        ? `<div class="card success"><h4>빌드 성공</h4><div class="cmds">${b.commands.map((c) => `<code>${esc(c)}</code>`).join(" ")}</div></div>`
+        : `<div class="card failure"><h4>빌드 실패${b.failedCommand ? `: <code>${esc(b.failedCommand)}</code>` : ""}</h4>
+            ${b.errorExcerpt ? `<pre class="out" data-key="${esc(job.id)}/build-error">${esc(b.errorExcerpt)}</pre>` : ""}
+            ${b.logPath ? `<button class="link" data-action="open-path" data-path="${esc(b.logPath)}">전체 로그 열기</button>` : ""}
+          </div>`;
+    return `
+      <h4 style="margin:12px 0 6px">도구 확인 결과 · ${esc(r.repoName)}</h4>
+      <table><thead><tr><th>도구</th><th>필요</th><th>설치됨</th><th>상태</th><th>근거</th></tr></thead><tbody>${rows}</tbody></table>
+      ${r.notes.length ? `<ul class="hint">${r.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+      ${build}`;
+  }
+  if (r.type === "actionsFailures") {
+    const range = `${fmtTime(r.since)} ~ ${r.until ? fmtTime(r.until) : "지금"}`;
+    const skipped = r.reposSkipped.length
+      ? `<details><summary class="muted">Actions를 읽을 수 없는 저장소 ${r.reposSkipped.length}개</summary><p class="hint">${r.reposSkipped.map(esc).join(", ")}</p></details>`
+      : "";
+    if (!r.failures.length) {
+      return `<div class="card success"><h4>${esc(r.periodLabel)} 실패한 실행이 없습니다</h4>
+        <p class="muted" style="margin:0">@${esc(r.account)} · 저장소 ${r.reposChecked}개 확인 · ${range}</p>${skipped}</div>`;
+    }
+    const rows = r.failures
+      .map(
+        (f) => `<tr>
+          <td>${esc(f.repo)}</td>
+          <td>${esc(f.workflow)} <span class="muted">#${f.runNumber}</span><div class="muted">${esc(f.title)}</div></td>
+          <td>${fmtTime(f.createdAt)}</td>
+          <td>${esc(f.branch || "")}<div class="muted">${esc(f.event)}</div></td>
+          <td><button class="link" data-action="open-url" data-url="${esc(f.url)}">열기</button></td>
+        </tr>`,
+      )
+      .join("");
+    return `
+      <h4 style="margin:12px 0 6px">실패한 실행 ${r.failures.length}건 · @${esc(r.account)} · ${range}</h4>
+      <table><thead><tr><th>저장소</th><th>워크플로</th><th>실행 시각</th><th>브랜치</th><th>상세</th></tr></thead><tbody>${rows}</tbody></table>
+      ${skipped}`;
+  }
+  return "";
+}
+
+// ---- actions --------------------------------------------------------------
+
+async function submit() {
+  const text = input.value.trim();
+  if (!text) return;
+  const id = await call("submit_request", { text });
+  state.history = [text, ...state.history.filter((h) => h !== text)].slice(0, 30);
+  localStorage.setItem("history", JSON.stringify(state.history));
+  state.historyPos = -1;
+  state.expanded = id;
+  input.value = "";
+  showJobs();
+}
+
+const respond = (jobId, response) => call("respond", { jobId, response });
+
+jobsEl.addEventListener("click", async (e) => {
+  const t = e.target.closest("[data-action]");
+  if (!t) return;
+  const jobEl = t.closest(".job");
+  const id = jobEl?.dataset.id;
+  const job = id && state.jobs.get(id);
+  switch (t.dataset.action) {
+    case "toggle":
+      state.expanded = state.expanded === id ? null : id;
+      renderAll();
+      for (const el of jobsEl.querySelectorAll(".job")) renderJob(el, state.jobs.get(el.dataset.id));
+      break;
+    case "cancel":
+      await call("cancel_job", { jobId: id });
+      break;
+    case "pick-repo":
+      state.repoChoice[id] = t.value;
+      break;
+    case "confirm-repo": {
+      const path = state.repoChoice[id] ?? job.prompt.candidates[0]?.path;
+      if (path) await respond(id, { type: "selectRepo", path });
+      break;
+    }
+    case "browse-repo": {
+      const path = await call("pick_folder");
+      if (path) await respond(id, { type: "selectRepo", path });
+      break;
+    }
+    case "toggle-change": {
+      const set = state.approvals[id];
+      t.checked ? set.add(t.value) : set.delete(t.value);
+      break;
+    }
+    case "approve":
+      await respond(id, { type: "approve", approved: true, changeIds: [...(state.approvals[id] || [])] });
+      break;
+    case "decline":
+      await respond(id, { type: "approve", approved: false, changeIds: [] });
+      break;
+    case "connect-github": {
+      const token = jobEl.querySelector(`#token-${CSS.escape(id)}`).value;
+      const login = await call("github_connect", { token });
+      toastOk(`@${login} 계정을 연결했습니다`);
+      await respond(id, { type: "retry" });
+      break;
+    }
+    case "retry":
+      await respond(id, { type: "retry" });
+      break;
+    case "open-url":
+      await call("open_url", { url: t.dataset.url });
+      break;
+    case "open-path":
+      await call("open_path", { path: t.dataset.path });
+      break;
+  }
+});
+
+// Remember which output panes are open across re-renders.
+jobsEl.addEventListener(
+  "toggle",
+  (e) => {
+    const d = e.target;
+    if (d.tagName !== "DETAILS" || !d.dataset.key) return;
+    d.open ? state.openOutputs.add(d.dataset.key) : state.openOutputs.delete(d.dataset.key);
+  },
+  true,
+);
+
+function toastOk(msg) {
+  const el = document.createElement("div");
+  el.className = "card success";
+  el.textContent = msg;
+  jobsEl.prepend(el);
+  setTimeout(() => el.remove(), 3000);
+}
+
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing) {
+    e.preventDefault();
+    submit();
+  } else if (e.key === "ArrowUp" && (!input.value.trim() || state.historyPos >= 0)) {
+    if (state.historyPos + 1 < state.history.length) {
+      state.historyPos++;
+      input.value = state.history[state.historyPos];
+      e.preventDefault();
+    }
+  } else if (e.key === "ArrowDown" && state.historyPos >= 0) {
+    state.historyPos--;
+    input.value = state.historyPos >= 0 ? state.history[state.historyPos] : "";
+    e.preventDefault();
+  }
+});
+$("#submit").addEventListener("click", submit);
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !e.isComposing) {
+    if (!$("#settings").hidden) showJobs();
+    else invoke("hide_window");
+  }
+});
+
+$("#examples").addEventListener("click", (e) => {
+  const c = e.target.closest("[data-example]");
+  if (c) {
+    input.value = c.dataset.example;
+    input.focus();
+  }
+});
+
+$("#clear-finished").addEventListener("click", async () => {
+  await call("clear_finished");
+});
+
+// ---- settings -------------------------------------------------------------
+
+function showJobs() {
+  $("#settings").hidden = true;
+  jobsEl.hidden = false;
+  renderAll();
+  input.focus();
+}
+
+async function showSettings() {
+  jobsEl.hidden = true;
+  $("#examples").hidden = true;
+  $("#settings").hidden = false;
+  $("#settings-msg").textContent = "";
+  const v = await call("get_settings");
+  $("#hotkey").value = v.settings.hotkey;
+  $("#hotkey-state").textContent = v.activeHotkey ? `사용 중: ${v.activeHotkey}` : "등록되지 않음";
+  $("#hide-on-blur").checked = v.settings.hideOnBlur;
+  $("#scan-roots").value = v.settings.scanRoots.join("\n");
+  $("#gh-api").value = v.settings.githubApi;
+  $("#use-claude").checked = v.settings.useClaude;
+  $("#anthropic-state").textContent = v.anthropicKeyStored
+    ? "API 키가 저장되어 있습니다."
+    : v.anthropicKeyFromEnv
+      ? "환경 변수 ANTHROPIC_API_KEY를 사용합니다."
+      : "API 키가 없어 내장 규칙으로 해석합니다.";
+  $("#version").textContent = `v${v.version}`;
+  $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
+  refreshGitHub();
+}
+
+async function refreshGitHub() {
+  const el = $("#gh-status");
+  el.textContent = "확인 중…";
+  el.className = "muted";
+  try {
+    const s = await invoke("github_status");
+    if (s.connected) el.textContent = `연결됨: @${s.login} (${s.sourceLabel})`;
+    else if (s.error) {
+      el.textContent = `${s.sourceLabel}: ${s.error}`;
+      el.className = "error";
+    } else el.textContent = "연결되어 있지 않습니다.";
+  } catch (e) {
+    el.textContent = String(e);
+    el.className = "error";
+  }
+}
+
+$("#toggle-settings").addEventListener("click", () => ($("#settings").hidden ? showSettings() : showJobs()));
+$("#settings-close").addEventListener("click", showJobs);
+$("#settings-save").addEventListener("click", async () => {
+  const settings = {
+    hotkey: $("#hotkey").value.trim() || "Ctrl+Alt+Space",
+    hideOnBlur: $("#hide-on-blur").checked,
+    scanRoots: $("#scan-roots").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    githubApi: $("#gh-api").value.trim() || "https://api.github.com",
+    useClaude: $("#use-claude").checked,
+  };
+  try {
+    await invoke("save_settings", { settings });
+    $("#settings-msg").textContent = "저장했습니다";
+    showSettings();
+  } catch (e) {
+    $("#settings-msg").textContent = String(e);
+  }
+});
+$("#gh-connect").addEventListener("click", async () => {
+  const login = await call("github_connect", { token: $("#gh-token").value });
+  $("#gh-token").value = "";
+  $("#settings-msg").textContent = `@${login} 연결됨`;
+  refreshGitHub();
+});
+$("#gh-disconnect").addEventListener("click", async () => {
+  await call("github_disconnect");
+  refreshGitHub();
+});
+$("#anthropic-save").addEventListener("click", async () => {
+  await call("set_anthropic_key", { key: $("#anthropic-key").value });
+  $("#anthropic-key").value = "";
+  showSettings();
+});
+$("#anthropic-clear").addEventListener("click", async () => {
+  await call("set_anthropic_key", { key: null });
+  showSettings();
+});
+$("#quit").addEventListener("click", () => invoke("quit"));
+document.querySelector(".about").addEventListener("click", (e) => {
+  const a = e.target.closest("[data-url]");
+  if (a) {
+    e.preventDefault();
+    call("open_url", { url: a.dataset.url });
+  }
+});
+
+// ---- events ---------------------------------------------------------------
+
+function upsert(job) {
+  const isNew = !state.jobs.has(job.id);
+  const prev = state.jobs.get(job.id);
+  state.jobs.set(job.id, job);
+  // Bring forward a job that just started waiting for the user.
+  if (job.prompt && !prev?.prompt && state.expanded !== job.id) {
+    state.expanded = job.id;
+    state.jobs.set(job.id, job);
+    if (!isNew) {
+      for (const el of jobsEl.querySelectorAll(".job")) renderJob(el, state.jobs.get(el.dataset.id));
+      return;
+    }
+  }
+  if (isNew) {
+    state.order.unshift(job.id);
+    renderAll();
+  } else {
+    renderJobById(job.id);
+  }
+  if (!isActive(job)) {
+    delete state.approvals[job.id];
+    delete state.repoChoice[job.id];
+  }
+}
+
+async function reload() {
+  const jobs = await invoke("list_jobs");
+  state.jobs = new Map(jobs.map((j) => [j.id, j]));
+  state.order = jobs.map((j) => j.id);
+  if (state.expanded && !state.jobs.has(state.expanded)) state.expanded = null;
+  // Open the job that needs the user, else the newest running one.
+  const needy = jobs.find((j) => j.status === "needsInput" || j.status === "awaitingApproval") || jobs.find(isActive);
+  if (needy && !state.expanded) state.expanded = needy.id;
+  jobsEl.innerHTML = "";
+  renderAll();
+}
+
+listen("job-updated", (e) => upsert(e.payload));
+listen("jobs-cleared", reload);
+listen("launcher-shown", async () => {
+  await reload();
+  if ($("#settings").hidden) input.focus();
+});
+
+(async () => {
+  await reload();
+  const v = await invoke("get_settings");
+  $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
+  input.focus();
+})();

@@ -1,1 +1,84 @@
-# edwin
+# Edwin
+
+Edwin은 Windows 어디에서든 단축키로 불러, 자연어로 웹 작업과 개인 PC 개발환경 셋업을 맡기는 데스크톱 앱입니다. Rust와 Tauri 2로 만들었습니다.
+
+## 쓰는 법
+
+1. Edwin은 시스템 트레이에서 대기합니다. **Ctrl+Alt+Space**(설정에서 변경 가능)를 누르면 지금 쓰는 앱 위에 입력창이 열립니다.
+2. 한국어로 요청하고 Enter를 누릅니다.
+3. 할 일과 실행 대상이 표시됩니다. 저장소가 여러 개 맞으면 고르라고 묻고, 하나도 맞지 않으면 폴더를 직접 고를 수 있습니다.
+4. 조회와 진단은 바로 실행합니다. 도구 설치와 빌드는 대상과 명령을 보여 주고, 승인한 항목만 실행합니다.
+5. Esc를 누르거나 창을 닫아도 작업은 계속됩니다. 다시 열면 진행 상황을 보고 취소할 수 있습니다. 창이 닫혀 있을 때 작업이 선택·승인을 기다리거나 끝나면 알림을 띄웁니다.
+6. 끝나면 확인한 결과와 적용된 변경을 보여 줍니다. 실패하거나 취소하면 완료된 단계, 실패하거나 중단된 단계, 이미 적용된 변경을 보여 줍니다.
+
+### 첫 버전에서 할 수 있는 일
+
+**로컬 개발환경 셋업**: `이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.`
+
+- 저장소 파일에서 요구 사항을 읽습니다: `package.json`(engines, packageManager, 잠금 파일), `.nvmrc`, `.node-version`, `Cargo.toml`(rust-version), `rust-toolchain(.toml)`, `go.mod`, `pyproject.toml`(requires-python), `requirements.txt`, `.python-version`, `*.csproj`/`*.sln`/`global.json`, `pom.xml`, `build.gradle(.kts)`, `CMakeLists.txt`. Tauri 프로젝트의 `src-tauri`도 함께 봅니다.
+- 설치된 도구의 버전을 확인합니다(Git, Node.js, pnpm, Yarn, Bun, Rust, Visual Studio C++ 빌드 도구, Python, Go, .NET SDK, JDK, Maven, Gradle, CMake).
+- 부족한 도구를 승인받은 뒤 `winget`으로 설치합니다(pnpm·Yarn은 `npm install -g`). 설치 후에는 PATH를 레지스트리에서 다시 읽고 버전을 다시 확인해, 실제로 요구를 만족했는지로 성공을 판단합니다.
+- 설치된 버전이 요구보다 높으면(예: Node 22에 `^18` 요구) 자동으로 내리지 않고 버전 관리자를 안내합니다.
+- 실제 빌드 명령을 실행하고 출력을 보여 줍니다. 실패하면 실패한 명령, 오류 부분, 전체 로그 파일을 보여 줍니다.
+
+**GitHub Actions 실패 내역 조회**: `내 GitHub 프로젝트 중 이번 주에 실패한 Actions를 모아줘.`
+
+- 연결된 계정으로 접근할 수 있는 저장소(소유, 협업, 조직)에서 실패한 실행을 모읍니다. 보관된 저장소는 건너뜁니다.
+- 저장소, 워크플로 이름, 실행 번호, 실행 시각, 브랜치와 이벤트, 상세 링크를 보여 줍니다.
+- 기간: 오늘, 어제, 이번 주(월요일부터), 지난주, 이번 달, 최근 N일. 말하지 않으면 이번 주입니다.
+- 결과가 없거나 계정 연결이 필요하면 그렇다고 표시하고, 그 자리에서 토큰을 넣어 이어서 실행할 수 있습니다.
+
+### 계정과 키
+
+- **GitHub**: 이 순서로 찾습니다. ① 설정에서 넣은 토큰(Windows 자격 증명 관리자에 보관) ② 환경 변수 `GITHUB_TOKEN`/`GH_TOKEN` ③ GitHub CLI 로그인(`gh auth login`). 클래식 토큰은 `repo` 권한, 세분화된 토큰은 Actions·Metadata 읽기 권한이 필요합니다. GitHub Enterprise Server는 설정에서 API 주소를 `https://호스트/api/v3`로 바꿉니다.
+- **Claude(선택)**: Anthropic API 키를 설정에 넣거나 `ANTHROPIC_API_KEY`가 있으면 요청을 Claude(`claude-opus-5-5`, 구조화 출력)로 해석합니다. 키가 없거나 호출이 실패하면 내장 규칙으로 해석하므로 오프라인에서도 동작합니다. 요청이 안전 분류기에 걸리면 API가 다른 모델로 다시 시도하도록 서버 측 fallback을 켜 두었습니다.
+
+## 빌드
+
+Windows에서:
+
+```powershell
+winget install Rustlang.Rustup
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install OpenJS.NodeJS.LTS
+npm install -g pnpm
+
+pnpm install
+pnpm dev        # 개발 실행
+pnpm build      # 설치 파일(NSIS, MSI) 만들기: target/release/bundle/
+```
+
+프런트엔드는 번들러 없는 HTML/CSS/JS(`ui/`)라 Node.js는 Tauri CLI에만 필요합니다. `cargo run -p edwin`으로도 실행됩니다. 개발 중 `EDWIN_SHOW=1`을 주면 시작하자마자 입력창이 열립니다.
+
+## 구조
+
+```
+crates/edwin-core/   작업 엔진 (Tauri와 무관, 단독 테스트 가능)
+  intent.rs          요청 해석 (내장 규칙)
+  claude.rs          요청 해석 (Claude API, 선택)
+  repos.rs           로컬 Git 저장소 찾기와 순위
+  requirements.rs    저장소 파일에서 필요한 도구·버전·빌드 명령 읽기
+  tools.rs           도구 버전 확인, winget/brew 설치 계획
+  version.rs         npm·PEP 440·고정 버전 등 버전 조건 해석
+  shell.rs           취소 가능한 명령 실행, 로그, PATH 다시 읽기
+  github.rs          GitHub REST (계정, 저장소, 실패한 실행)
+  jobs.rs            백그라운드 작업, 선택·승인 대기, 취소, 결과 요약
+  setup_job.rs       개발환경 셋업 작업
+  actions_job.rs     Actions 실패 조회 작업
+src-tauri/           트레이, 전역 단축키, 입력창, 알림, 명령
+ui/                  입력창 화면
+```
+
+작업은 백엔드가 소유하고, 화면은 `job-updated` 이벤트로 받은 상태를 그리기만 합니다. 그래서 창을 닫아도 작업이 이어지고, 다시 열면 같은 상태를 보여 줍니다.
+
+## 테스트
+
+```sh
+cargo test --workspace
+# 실제 요청을 터미널에서 실행 (선택·승인은 표준 입력으로 응답)
+cargo run -p edwin-core --example cli -- "이번 주에 실패한 Actions를 모아줘"
+```
+
+---
+
+© 2026 [Euiyun Lab](https://euiyun.com)

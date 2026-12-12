@@ -1,0 +1,486 @@
+//! Edwin desktop shell: tray icon, global shortcut, launcher window and the
+//! commands the UI calls. The work itself lives in `edwin-core`.
+
+use edwin_core::CancellationToken;
+use edwin_core::context::TokenSource;
+use edwin_core::model::{Job, JobStatus, Response};
+use edwin_core::settings::{KeyringStore, Secret, Settings};
+use edwin_core::{Context, EventSink, JobManager};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+
+const TRAY_ID: &str = "edwin-tray";
+
+struct AppState {
+    jobs: JobManager,
+    /// Keep the launcher open while a native dialog has focus.
+    pinned: AtomicBool,
+    hotkey: Mutex<Option<String>>,
+}
+
+struct TauriSink {
+    app: AppHandle,
+}
+
+fn launcher_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+        .unwrap_or(false)
+}
+
+impl EventSink for TauriSink {
+    fn job_updated(&self, job: &Job, previous: JobStatus) {
+        let _ = self.app.emit("job-updated", job);
+        if job.status == previous {
+            return;
+        }
+        refresh_tray(&self.app);
+        // Tell the user when a job they cannot see needs them or finished.
+        if launcher_visible(&self.app) {
+            return;
+        }
+        let body = match job.status {
+            JobStatus::NeedsInput => "선택이 필요합니다",
+            JobStatus::AwaitingApproval => "변경 승인이 필요합니다",
+            JobStatus::Succeeded => "완료했습니다",
+            JobStatus::Failed => "실패했습니다",
+            _ => return,
+        };
+        let detail = job.summary.clone().unwrap_or_else(|| job.request.clone());
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title(format!("Edwin: {body}"))
+            .body(detail)
+            .show();
+    }
+}
+
+fn refresh_tray(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let n = state.jobs.active_count();
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let hotkey = state.hotkey.lock().unwrap().clone().unwrap_or_default();
+        let tip = if n > 0 {
+            format!("Edwin — 진행 중인 작업 {n}개")
+        } else {
+            format!("Edwin — {hotkey}로 열기")
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+fn show_launcher(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    // Open on the monitor under the mouse, horizontally centered, near the top.
+    if let Ok(cursor) = app.cursor_position()
+        && let Ok(Some(m)) = app.monitor_from_point(cursor.x, cursor.y)
+        && let Ok(size) = w.outer_size()
+    {
+        let area = m.work_area();
+        let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
+        let y = area.position.y + (area.size.height as f64 * 0.16) as i32;
+        let _ = w.set_position(PhysicalPosition::new(x, y));
+    }
+    let _ = w.unminimize();
+    let _ = w.show();
+    let _ = w.set_focus();
+    let _ = app.emit("launcher-shown", ());
+}
+
+fn hide_launcher(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+}
+
+fn toggle_launcher(app: &AppHandle) {
+    if launcher_visible(app) {
+        hide_launcher(app)
+    } else {
+        show_launcher(app)
+    }
+}
+
+fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    let state = app.state::<AppState>();
+    let previous = state.hotkey.lock().unwrap().take();
+    if let Some(old) = previous.as_deref() {
+        let _ = gs.unregister(old);
+    }
+    let result = gs
+        .on_shortcut(hotkey, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                toggle_launcher(app);
+            }
+        })
+        .map_err(|e| format!("단축키 {hotkey}를 등록할 수 없습니다: {e}"));
+    match &result {
+        Ok(()) => *state.hotkey.lock().unwrap() = Some(hotkey.to_string()),
+        Err(_) => {
+            // Put the old one back so the launcher stays reachable.
+            if let Some(old) = previous {
+                let restored = gs
+                    .on_shortcut(old.as_str(), |app, _s, e| {
+                        if e.state == ShortcutState::Pressed {
+                            toggle_launcher(app);
+                        }
+                    })
+                    .is_ok();
+                if restored {
+                    *state.hotkey.lock().unwrap() = Some(old);
+                }
+            }
+        }
+    }
+    refresh_tray(app);
+    result
+}
+
+// ---- commands -------------------------------------------------------------
+
+#[tauri::command]
+async fn submit_request(state: tauri::State<'_, AppState>, text: String) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err("요청을 입력하세요".into());
+    }
+    Ok(state.jobs.submit(&text))
+}
+
+#[tauri::command]
+fn list_jobs(state: tauri::State<'_, AppState>) -> Vec<Job> {
+    state.jobs.list()
+}
+
+#[tauri::command]
+fn respond(
+    state: tauri::State<'_, AppState>,
+    job_id: String,
+    response: Response,
+) -> Result<(), String> {
+    state.jobs.respond(&job_id, response)
+}
+
+#[tauri::command]
+fn cancel_job(state: tauri::State<'_, AppState>, job_id: String) -> bool {
+    state.jobs.cancel(&job_id)
+}
+
+#[tauri::command]
+fn clear_finished(app: AppHandle, state: tauri::State<'_, AppState>) {
+    state.jobs.clear_finished();
+    let _ = app.emit("jobs-cleared", ());
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsView {
+    settings: Settings,
+    active_hotkey: Option<String>,
+    anthropic_key_stored: bool,
+    anthropic_key_from_env: bool,
+    github_token_stored: bool,
+    version: String,
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsView {
+    let ctx = state.jobs.context();
+    SettingsView {
+        settings: ctx.settings(),
+        active_hotkey: state.hotkey.lock().unwrap().clone(),
+        anthropic_key_stored: ctx.secrets.get(Secret::AnthropicKey).is_some(),
+        anthropic_key_from_env: std::env::var("ANTHROPIC_API_KEY").is_ok_and(|k| !k.is_empty()),
+        github_token_stored: ctx.secrets.get(Secret::GitHubToken).is_some(),
+        version: app.package_info().version.to_string(),
+    }
+}
+
+#[tauri::command]
+fn save_settings(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    settings: Settings,
+) -> Result<(), String> {
+    let hotkey_changed = state.hotkey.lock().unwrap().as_deref() != Some(settings.hotkey.as_str());
+    if hotkey_changed {
+        register_hotkey(&app, &settings.hotkey)?;
+    }
+    state
+        .jobs
+        .context()
+        .save_settings(settings)
+        .map_err(|e| format!("설정을 저장할 수 없습니다: {e}"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GitHubStatus {
+    connected: bool,
+    login: Option<String>,
+    source: Option<TokenSource>,
+    source_label: Option<String>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+async fn github_status(state: tauri::State<'_, AppState>) -> Result<GitHubStatus, String> {
+    let ctx = state.jobs.context().clone();
+    let cancel = CancellationToken::new();
+    let Some((token, source)) = ctx.github_token(&cancel).await else {
+        return Ok(GitHubStatus {
+            connected: false,
+            login: None,
+            source: None,
+            source_label: None,
+            error: None,
+        });
+    };
+    match ctx.github(token).login().await {
+        Ok(login) => Ok(GitHubStatus {
+            connected: true,
+            login: Some(login),
+            source: Some(source),
+            source_label: Some(source.label().into()),
+            error: None,
+        }),
+        Err(e) => Ok(GitHubStatus {
+            connected: false,
+            login: None,
+            source: Some(source),
+            source_label: Some(source.label().into()),
+            error: Some(e.to_string()),
+        }),
+    }
+}
+
+/// Check the token against GitHub, then keep it in the OS credential store.
+#[tauri::command]
+async fn github_connect(
+    state: tauri::State<'_, AppState>,
+    token: String,
+) -> Result<String, String> {
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err("토큰을 입력하세요".into());
+    }
+    let ctx = state.jobs.context().clone();
+    let login = ctx
+        .github(token.clone())
+        .login()
+        .await
+        .map_err(|e| e.to_string())?;
+    ctx.secrets
+        .set(Secret::GitHubToken, &token)
+        .map_err(|e| format!("토큰을 저장할 수 없습니다: {e}"))?;
+    Ok(login)
+}
+
+#[tauri::command]
+fn github_disconnect(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state
+        .jobs
+        .context()
+        .secrets
+        .delete(Secret::GitHubToken)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_anthropic_key(state: tauri::State<'_, AppState>, key: Option<String>) -> Result<(), String> {
+    let secrets = &state.jobs.context().secrets;
+    match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        Some(k) => secrets.set(Secret::AnthropicKey, &k),
+        None => secrets.delete(Secret::AnthropicKey),
+    }
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn hide_window(app: AppHandle) {
+    hide_launcher(&app);
+}
+
+#[tauri::command]
+fn set_pinned(state: tauri::State<'_, AppState>, pinned: bool) {
+    state.pinned.store(pinned, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Option<String> {
+    let state = app.state::<AppState>();
+    state.pinned.store(true, Ordering::SeqCst);
+    let picker = app.dialog().file().set_title("저장소 폴더 선택");
+    let picked = tauri::async_runtime::spawn_blocking(move || picker.blocking_pick_folder())
+        .await
+        .ok()
+        .flatten();
+    state.pinned.store(false, Ordering::SeqCst);
+    show_launcher(&app);
+    picked
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.display().to_string())
+}
+
+#[tauri::command]
+fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("웹 주소만 열 수 있습니다".into());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// Open a log file or folder Edwin itself wrote or was pointed at.
+#[tauri::command]
+fn open_path(app: AppHandle, path: String) -> Result<(), String> {
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
+}
+
+// ---- setup ----------------------------------------------------------------
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Edwin 열기", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(app.default_window_icon().cloned().expect("app icon"))
+        .tooltip("Edwin")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, e| match e.id.as_ref() {
+            "open" => show_launcher(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, e| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = e
+            {
+                show_launcher(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        // First: a second launch only brings up the running instance.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_launcher(app)
+        }))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let handle = app.handle().clone();
+            let config_dir = app.path().app_config_dir()?;
+            let log_dir = app.path().app_log_dir()?.join("jobs");
+            let settings_path = config_dir.join("settings.json");
+            let settings = Settings::load(&settings_path);
+            let hotkey = settings.hotkey.clone();
+            let ctx = Arc::new(Context::new(
+                settings,
+                Some(settings_path),
+                Arc::new(KeyringStore),
+                log_dir,
+            ));
+            let jobs = JobManager::new(
+                ctx,
+                Arc::new(TauriSink {
+                    app: handle.clone(),
+                }),
+            );
+            app.manage(AppState {
+                jobs,
+                pinned: AtomicBool::new(false),
+                hotkey: Mutex::new(None),
+            });
+
+            build_tray(&handle)?;
+            // Development: open the launcher right away (EDWIN_SHOW=1).
+            if std::env::var_os("EDWIN_SHOW").is_some() {
+                show_launcher(&handle);
+            }
+            if let Err(e) = register_hotkey(&handle, &hotkey) {
+                let _ = handle
+                    .notification()
+                    .builder()
+                    .title("Edwin")
+                    .body(format!(
+                        "{e}. 트레이 아이콘에서 열어 설정에서 다른 단축키를 지정하세요."
+                    ))
+                    .show();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                // Closing only hides: jobs keep running in the tray.
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            WindowEvent::Focused(false) => {
+                let app = window.app_handle();
+                let state = app.state::<AppState>();
+                if state.jobs.context().settings().hide_on_blur
+                    && !state.pinned.load(Ordering::SeqCst)
+                {
+                    let _ = window.hide();
+                }
+            }
+            _ => {}
+        })
+        .invoke_handler(tauri::generate_handler![
+            submit_request,
+            list_jobs,
+            respond,
+            cancel_job,
+            clear_finished,
+            get_settings,
+            save_settings,
+            github_status,
+            github_connect,
+            github_disconnect,
+            set_anthropic_key,
+            hide_window,
+            set_pinned,
+            pick_folder,
+            open_url,
+            open_path,
+            quit
+        ])
+        .run(tauri::generate_context!())
+        .expect("Edwin을 시작할 수 없습니다");
+}

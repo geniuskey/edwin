@@ -1,0 +1,243 @@
+//! Data shared between the job engine and the UI. Everything here is serialized
+//! to the front end as camelCase JSON.
+
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobStatus {
+    /// Interpreting the request and gathering facts (read-only).
+    Planning,
+    /// Waiting for the user to pick something (repository, folder, account).
+    NeedsInput,
+    /// Waiting for the user to approve listed changes.
+    AwaitingApproval,
+    /// Applying approved changes or running a build.
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn is_finished(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Skipped,
+    Cancelled,
+}
+
+/// What a step does to the machine: read-only steps run without asking,
+/// change steps only after approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepKind {
+    Read,
+    Change,
+    Build,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Step {
+    pub id: String,
+    pub title: String,
+    pub kind: StepKind,
+    pub status: StepStatus,
+    /// One-line outcome shown under the title.
+    pub detail: Option<String>,
+    /// Shell command the step ran, if any.
+    pub command: Option<String>,
+    /// Last lines of the command's output.
+    pub output: Option<String>,
+    /// Full log on disk.
+    pub log_path: Option<String>,
+}
+
+impl Step {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, kind: StepKind) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            kind,
+            status: StepStatus::Pending,
+            detail: None,
+            command: None,
+            output: None,
+            log_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoCandidate {
+    pub name: String,
+    pub path: String,
+    pub remote: Option<String>,
+    /// Why it matched, e.g. "이름 일치".
+    pub reason: String,
+}
+
+/// A change Edwin wants to make, shown before approval.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedChange {
+    pub id: String,
+    /// "설치", "업그레이드", "설정", "빌드".
+    pub action: String,
+    /// What is changed: a tool, a folder.
+    pub target: String,
+    pub description: String,
+    pub commands: Vec<String>,
+    /// False when Edwin cannot do it automatically and only gives guidance.
+    pub automatic: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Prompt {
+    #[serde(rename_all = "camelCase")]
+    SelectRepo {
+        message: String,
+        candidates: Vec<RepoCandidate>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Approve {
+        message: String,
+        changes: Vec<PlannedChange>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ConnectGitHub { message: String },
+}
+
+/// The user's answer to a [`Prompt`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Response {
+    #[serde(rename_all = "camelCase")]
+    SelectRepo { path: String },
+    /// `change_ids` lists the approved changes; an empty list with
+    /// `approved: false` declines everything.
+    #[serde(rename_all = "camelCase")]
+    Approve {
+        approved: bool,
+        change_ids: Vec<String>,
+    },
+    /// The account was connected (or the user wants to try again).
+    Retry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedChange {
+    pub target: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolState {
+    Ok,
+    Missing,
+    Outdated,
+    /// Found but the version could not be read or compared.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCheckRow {
+    pub tool: String,
+    pub name: String,
+    pub required: Option<String>,
+    pub sources: Vec<String>,
+    pub found: Option<String>,
+    pub state: ToolState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildOutcome {
+    pub success: bool,
+    pub commands: Vec<String>,
+    pub failed_command: Option<String>,
+    pub error_excerpt: Option<String>,
+    pub log_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupReport {
+    pub repo_name: String,
+    pub repo_path: String,
+    pub tools: Vec<ToolCheckRow>,
+    pub build: Option<BuildOutcome>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedRun {
+    pub repo: String,
+    pub workflow: String,
+    pub title: String,
+    pub branch: Option<String>,
+    pub event: String,
+    pub conclusion: String,
+    pub run_number: u64,
+    pub created_at: DateTime<Local>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailuresReport {
+    pub account: String,
+    pub period_label: String,
+    pub since: DateTime<Local>,
+    pub until: Option<DateTime<Local>>,
+    pub repos_checked: usize,
+    /// Repositories that could not be read (Actions disabled, no permission).
+    pub repos_skipped: Vec<String>,
+    pub failures: Vec<FailedRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum JobResult {
+    Setup(SetupReport),
+    ActionsFailures(FailuresReport),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: String,
+    pub request: String,
+    pub created_at: DateTime<Local>,
+    pub finished_at: Option<DateTime<Local>>,
+    /// What Edwin will do, in one Korean sentence.
+    pub task: String,
+    /// Where it runs: a repository path, "GitHub: user", "이 PC".
+    pub target: Option<String>,
+    /// "claude" or "rules": how the request was interpreted.
+    pub interpreted_by: String,
+    pub status: JobStatus,
+    pub steps: Vec<Step>,
+    pub prompt: Option<Prompt>,
+    pub applied_changes: Vec<AppliedChange>,
+    pub result: Option<JobResult>,
+    /// Final one-line message (success, failure reason, cancellation).
+    pub summary: Option<String>,
+}

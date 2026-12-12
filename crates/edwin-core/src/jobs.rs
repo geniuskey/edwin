@@ -1,0 +1,444 @@
+//! The job engine: every request becomes a job that runs in the background,
+//! asks the user when it needs a choice or an approval, and can be cancelled.
+
+use crate::context::Context;
+use crate::intent::{self, Intent};
+use crate::model::*;
+use crate::shell::RunError;
+use chrono::Local;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+/// Receives every job change; the app forwards them to the UI.
+pub trait EventSink: Send + Sync + 'static {
+    fn job_updated(&self, job: &Job, previous: JobStatus);
+}
+
+const MAX_KEPT_JOBS: usize = 30;
+
+struct Entry {
+    job: Job,
+    cancel: CancellationToken,
+    reply: Option<oneshot::Sender<Response>>,
+}
+
+struct Inner {
+    ctx: Arc<Context>,
+    sink: Arc<dyn EventSink>,
+    jobs: Mutex<Vec<Entry>>,
+}
+
+#[derive(Clone)]
+pub struct JobManager {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum JobError {
+    #[error("취소됨")]
+    Cancelled,
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<RunError> for JobError {
+    fn from(e: RunError) -> Self {
+        match e {
+            RunError::Cancelled => Self::Cancelled,
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+pub type JobResultT<T> = Result<T, JobError>;
+
+impl JobManager {
+    pub fn new(ctx: Arc<Context>, sink: Arc<dyn EventSink>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                ctx,
+                sink,
+                jobs: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    pub fn context(&self) -> &Arc<Context> {
+        &self.inner.ctx
+    }
+
+    /// Start a job for `request`. Must be called inside a Tokio runtime.
+    pub fn submit(&self, request: &str) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let job = Job {
+            id: id.clone(),
+            request: request.trim().to_string(),
+            created_at: Local::now(),
+            finished_at: None,
+            task: "요청을 해석하는 중".into(),
+            target: None,
+            interpreted_by: "rules".into(),
+            status: JobStatus::Planning,
+            steps: vec![],
+            prompt: None,
+            applied_changes: vec![],
+            result: None,
+            summary: None,
+        };
+        let cancel = CancellationToken::new();
+        {
+            let mut jobs = self.inner.jobs.lock().unwrap();
+            jobs.insert(
+                0,
+                Entry {
+                    job: job.clone(),
+                    cancel: cancel.clone(),
+                    reply: None,
+                },
+            );
+            // Forget the oldest finished jobs.
+            while jobs.len() > MAX_KEPT_JOBS {
+                match jobs.iter().rposition(|e| e.job.status.is_finished()) {
+                    Some(i) => {
+                        jobs.remove(i);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.inner.sink.job_updated(&job, JobStatus::Planning);
+        let jc = JobCtx {
+            id: id.clone(),
+            inner: self.inner.clone(),
+            cancel,
+        };
+        let request = job.request.clone();
+        tokio::spawn(async move {
+            let outcome = run(&jc, &request).await;
+            jc.finish(outcome);
+        });
+        id
+    }
+
+    pub fn list(&self) -> Vec<Job> {
+        self.inner
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.job.clone())
+            .collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<Job> {
+        self.inner
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.job.id == id)
+            .map(|e| e.job.clone())
+    }
+
+    pub fn respond(&self, id: &str, response: Response) -> Result<(), String> {
+        let mut jobs = self.inner.jobs.lock().unwrap();
+        let entry = jobs
+            .iter_mut()
+            .find(|e| e.job.id == id)
+            .ok_or("작업을 찾을 수 없습니다")?;
+        let tx = entry
+            .reply
+            .take()
+            .ok_or("이 작업은 지금 응답을 기다리지 않습니다")?;
+        tx.send(response)
+            .map_err(|_| "작업이 이미 끝났습니다".to_string())
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        let jobs = self.inner.jobs.lock().unwrap();
+        match jobs.iter().find(|e| e.job.id == id) {
+            Some(e) if !e.job.status.is_finished() => {
+                e.cancel.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.inner
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| !e.job.status.is_finished())
+            .count()
+    }
+
+    /// Remove finished jobs from the list.
+    pub fn clear_finished(&self) {
+        self.inner
+            .jobs
+            .lock()
+            .unwrap()
+            .retain(|e| !e.job.status.is_finished());
+    }
+}
+
+/// A running job's handle on its own state.
+pub struct JobCtx {
+    pub id: String,
+    inner: Arc<Inner>,
+    pub cancel: CancellationToken,
+}
+
+impl JobCtx {
+    pub fn ctx(&self) -> &Context {
+        &self.inner.ctx
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut Job)) {
+        let (snapshot, prev) = {
+            let mut jobs = self.inner.jobs.lock().unwrap();
+            let Some(e) = jobs.iter_mut().find(|e| e.job.id == self.id) else {
+                return;
+            };
+            let prev = e.job.status;
+            f(&mut e.job);
+            (e.job.clone(), prev)
+        };
+        self.inner.sink.job_updated(&snapshot, prev);
+    }
+
+    pub fn snapshot(&self) -> Option<Job> {
+        self.inner
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.job.id == self.id)
+            .map(|e| e.job.clone())
+    }
+
+    pub fn add_step(&self, step: Step) {
+        self.update(|j| j.steps.push(step));
+    }
+
+    pub fn step(&self, id: &str, f: impl FnOnce(&mut Step)) {
+        self.update(|j| {
+            if let Some(s) = j.steps.iter_mut().find(|s| s.id == id) {
+                f(s)
+            }
+        });
+    }
+
+    pub fn start_step(&self, id: &str, title: &str, kind: StepKind) {
+        let mut s = Step::new(id, title, kind);
+        s.status = StepStatus::Running;
+        self.update(|j| {
+            j.status = match (kind, j.status) {
+                (StepKind::Read, JobStatus::Planning) => JobStatus::Planning,
+                (StepKind::Read, s @ JobStatus::Running) => s,
+                (StepKind::Read, _) => JobStatus::Planning,
+                _ => JobStatus::Running,
+            };
+            match j.steps.iter_mut().find(|x| x.id == id) {
+                Some(existing) => *existing = s,
+                None => j.steps.push(s),
+            }
+        });
+    }
+
+    pub fn end_step(&self, id: &str, status: StepStatus, detail: impl Into<String>) {
+        let detail = detail.into();
+        self.step(id, |s| {
+            s.status = status;
+            if !detail.is_empty() {
+                s.detail = Some(detail);
+            }
+        });
+    }
+
+    pub fn applied(&self, target: impl Into<String>, description: impl Into<String>) {
+        let c = AppliedChange {
+            target: target.into(),
+            description: description.into(),
+        };
+        self.update(|j| j.applied_changes.push(c));
+    }
+
+    /// Show `prompt` and wait for the user's answer.
+    pub async fn ask(&self, prompt: Prompt) -> JobResultT<Response> {
+        let (tx, rx) = oneshot::channel();
+        let status = match prompt {
+            Prompt::Approve { .. } => JobStatus::AwaitingApproval,
+            _ => JobStatus::NeedsInput,
+        };
+        let resume = {
+            let mut jobs = self.inner.jobs.lock().unwrap();
+            let e = jobs
+                .iter_mut()
+                .find(|e| e.job.id == self.id)
+                .ok_or(JobError::Cancelled)?;
+            e.reply = Some(tx);
+            e.job.status
+        };
+        self.update(|j| {
+            j.prompt = Some(prompt);
+            j.status = status;
+        });
+        let answer = tokio::select! {
+            r = rx => r.map_err(|_| JobError::Cancelled),
+            _ = self.cancel.cancelled() => Err(JobError::Cancelled),
+        };
+        self.update(|j| {
+            j.prompt = None;
+            j.status = if resume == JobStatus::Running {
+                JobStatus::Running
+            } else {
+                JobStatus::Planning
+            };
+        });
+        answer
+    }
+
+    /// Fail early when the user cancelled.
+    pub fn check_cancel(&self) -> JobResultT<()> {
+        if self.cancel.is_cancelled() {
+            Err(JobError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A per-step output sink that refreshes the UI at most a few times a second.
+    pub fn output_sink<'a>(&'a self, step_id: &'a str) -> OutputSink<'a> {
+        OutputSink {
+            jc: self,
+            step_id,
+            lines: Vec::new(),
+            last: Instant::now(),
+        }
+    }
+
+    fn finish(&self, outcome: JobResultT<String>) {
+        self.update(|j| {
+            let (status, step_end) = match &outcome {
+                Ok(_) => (JobStatus::Succeeded, StepStatus::Done),
+                Err(JobError::Cancelled) => (JobStatus::Cancelled, StepStatus::Cancelled),
+                Err(JobError::Failed(_)) => (JobStatus::Failed, StepStatus::Failed),
+            };
+            for s in &mut j.steps {
+                match s.status {
+                    StepStatus::Running => s.status = step_end,
+                    StepStatus::Pending => s.status = StepStatus::Skipped,
+                    _ => {}
+                }
+            }
+            j.status = status;
+            j.prompt = None;
+            j.finished_at = Some(Local::now());
+            j.summary = Some(match &outcome {
+                Ok(s) => s.clone(),
+                Err(JobError::Cancelled) => {
+                    if j.summary.is_none() {
+                        "사용자가 작업을 취소했습니다".into()
+                    } else {
+                        j.summary.clone().unwrap()
+                    }
+                }
+                Err(JobError::Failed(m)) => m.clone(),
+            });
+        });
+        // Drop any reply channel left behind.
+        if let Some(e) = self
+            .inner
+            .jobs
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e.job.id == self.id)
+        {
+            e.reply = None;
+        }
+    }
+}
+
+pub struct OutputSink<'a> {
+    jc: &'a JobCtx,
+    step_id: &'a str,
+    lines: Vec<String>,
+    last: Instant,
+}
+
+impl OutputSink<'_> {
+    const KEEP: usize = 60;
+
+    pub fn push(&mut self, line: &str) {
+        self.lines.push(line.to_string());
+        if self.lines.len() > Self::KEEP * 2 {
+            self.lines.drain(..self.lines.len() - Self::KEEP);
+        }
+        if self.last.elapsed() > Duration::from_millis(300) {
+            self.flush();
+        }
+    }
+
+    pub fn flush(&mut self) {
+        self.last = Instant::now();
+        let start = self.lines.len().saturating_sub(Self::KEEP);
+        let text = self.lines[start..].join("\n");
+        self.jc.step(self.step_id, |s| s.output = Some(text));
+    }
+}
+
+async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
+    jc.start_step("interpret", "요청 해석", StepKind::Read);
+    let settings = jc.ctx().settings();
+    let key = settings
+        .use_claude
+        .then(|| jc.ctx().anthropic_key())
+        .flatten();
+    let mut note = String::new();
+    if let Some(key) = key {
+        let r = tokio::select! {
+            r = crate::claude::interpret(&jc.ctx().http, &key, request) => Some(r),
+            _ = jc.cancel.cancelled() => None,
+        };
+        match r {
+            Some(Ok(i)) => return finish_interpret(jc, i, ""),
+            Some(Err(e)) => note = format!(" (Claude 해석 실패: {e})"),
+            None => {}
+        }
+    }
+    finish_interpret(jc, intent::interpret_with_rules(request), &note)
+}
+
+fn finish_interpret(jc: &JobCtx, i: intent::Interpretation, note: &str) -> intent::Interpretation {
+    let task = i.intent.task();
+    let by = if i.by == "claude" {
+        "Claude로 해석"
+    } else {
+        "규칙으로 해석"
+    };
+    jc.update(|j| {
+        j.task = task.clone();
+        j.interpreted_by = i.by.into();
+    });
+    jc.end_step("interpret", StepStatus::Done, format!("{by}{note}"));
+    i
+}
+
+async fn run(jc: &JobCtx, request: &str) -> JobResultT<String> {
+    let interpretation = interpret(jc, request).await;
+    jc.check_cancel()?;
+    match interpretation.intent {
+        Intent::DevSetup { repo_hint } => crate::setup_job::run(jc, repo_hint).await,
+        Intent::ActionsFailures { period } => crate::actions_job::run(jc, period).await,
+        Intent::Unsupported => Err(JobError::Failed(
+            "아직 처리할 수 없는 요청입니다. 지금은 ‘개발환경 셋업·빌드’와 ‘GitHub Actions 실패 조회’를 할 수 있습니다.".into(),
+        )),
+    }
+}

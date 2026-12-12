@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Edwin — 단축키로 불러 자연어로 맡기는 작업 도우미</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="bar" data-tauri-drag-region>
+        <span class="logo" data-tauri-drag-region aria-hidden="true">E</span>
+        <input
+          id="request"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="무엇을 맡길까요? 예: 이 PC에서 FolderAI를 빌드할 수 있게 준비해줘"
+          aria-label="요청"
+        />
+        <button id="submit" class="icon-btn" title="실행 (Enter)" aria-label="실행">↵</button>
+        <button id="toggle-settings" class="icon-btn" title="설정" aria-label="설정">⚙</button>
+      </header>
+
+      <main id="main">
+        <section id="examples" class="examples" hidden>
+          <p class="muted">이렇게 요청해 보세요</p>
+          <button class="chip" data-example="이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.">이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.</button>
+          <button class="chip" data-example="내 GitHub 프로젝트 중 이번 주에 실패한 Actions를 모아줘.">내 GitHub 프로젝트 중 이번 주에 실패한 Actions를 모아줘.</button>
+        </section>
+
+        <section id="jobs" aria-live="polite"></section>
+
+        <section id="settings" class="settings" hidden>
+          <h2>설정</h2>
+
+          <div class="field">
+            <label for="hotkey">전역 단축키</label>
+            <div class="row">
+              <input id="hotkey" type="text" placeholder="Ctrl+Alt+Space" />
+              <span id="hotkey-state" class="muted"></span>
+            </div>
+            <p class="hint">예: Ctrl+Alt+Space, Alt+Shift+E. 다른 앱이 쓰는 조합이면 등록에 실패합니다.</p>
+          </div>
+
+          <div class="field">
+            <label><input id="hide-on-blur" type="checkbox" /> 다른 곳을 클릭하면 창 숨기기</label>
+          </div>
+
+          <div class="field">
+            <label for="scan-roots">저장소를 찾을 폴더 (한 줄에 하나)</label>
+            <textarea id="scan-roots" rows="3" placeholder="D:\work&#10;C:\Users\me\source\repos"></textarea>
+            <p class="hint">여기에 적은 폴더를 먼저 찾고, 이어서 source\repos, git, dev, projects 같은 흔한 폴더를 찾습니다.</p>
+          </div>
+
+          <h3>GitHub 계정</h3>
+          <div class="field">
+            <p id="gh-status" class="muted">확인 중…</p>
+            <div class="row">
+              <input id="gh-token" type="password" placeholder="개인 액세스 토큰 (ghp_… 또는 github_pat_…)" />
+              <button id="gh-connect" class="btn">연결</button>
+              <button id="gh-disconnect" class="btn ghost">저장한 토큰 삭제</button>
+            </div>
+            <p class="hint">
+              GitHub CLI로 로그인(<code>gh auth login</code>)했다면 토큰 없이 그 계정을 씁니다. 토큰은 Windows 자격 증명 관리자에 보관합니다.
+              필요한 권한: 클래식 토큰은 <code>repo</code>, 세분화된 토큰은 Actions·Metadata 읽기.
+            </p>
+            <label for="gh-api">GitHub API 주소</label>
+            <input id="gh-api" type="text" placeholder="https://api.github.com" />
+            <p class="hint">GitHub Enterprise Server는 https://호스트/api/v3</p>
+          </div>
+
+          <h3>요청 해석</h3>
+          <div class="field">
+            <label><input id="use-claude" type="checkbox" /> Claude API로 요청 해석 (키가 없으면 내장 규칙 사용)</label>
+            <div class="row">
+              <input id="anthropic-key" type="password" placeholder="Anthropic API 키 (sk-ant-…)" />
+              <button id="anthropic-save" class="btn">저장</button>
+              <button id="anthropic-clear" class="btn ghost">삭제</button>
+            </div>
+            <p id="anthropic-state" class="hint"></p>
+          </div>
+
+          <div class="actions">
+            <button id="settings-save" class="btn primary">설정 저장</button>
+            <button id="settings-close" class="btn ghost">닫기</button>
+            <span id="settings-msg" class="muted"></span>
+          </div>
+
+          <div class="about">
+            <p>Edwin <span id="version"></span> — 단축키로 불러 자연어로 맡기는 작업 도우미</p>
+            <p>© 2026 <a href="#" data-url="https://euiyun.com">Euiyun Lab</a></p>
+            <button id="quit" class="btn ghost small">Edwin 종료</button>
+          </div>
+        </section>
+      </main>
+
+      <footer class="footer" data-tauri-drag-region>
+        <span><kbd>Enter</kbd> 실행</span>
+        <span><kbd>Esc</kbd> 닫기 (작업은 계속됨)</span>
+        <span id="footer-hotkey"></span>
+        <button id="clear-finished" class="link">끝난 작업 지우기</button>
+      </footer>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>
