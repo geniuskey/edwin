@@ -48,11 +48,7 @@ html, body {
   display: flex; align-items: center; gap: 10px;
   padding: 12px 14px; background: var(--panel); border-bottom: 1px solid var(--line);
 }
-.logo {
-  width: 28px; height: 28px; border-radius: 8px; flex: none;
-  display: grid; place-items: center; font-weight: 800; color: #fff;
-  background: linear-gradient(135deg, #2a2f57, var(--accent));
-}
+.logo { width: 32px; height: 32px; flex: none; }
 #request {
   flex: 1; font-size: 17px; padding: 8px 4px; border: 0; outline: 0;
   background: transparent; color: var(--text);
