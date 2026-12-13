@@ -97,8 +97,10 @@ function renderJob(el, job) {
   el.querySelectorAll("pre.out").forEach((pre) => {
     pinnedScroll.set(pre.dataset.key, pre.scrollHeight - pre.scrollTop - pre.clientHeight < 20 ? null : pre.scrollTop);
   });
+  const typed = new Map([...el.querySelectorAll("input[id], textarea[id]")].map((i) => [i.id, i.type === "checkbox" ? i.checked : i.value]));
+  const focusedId = el.contains(document.activeElement) ? document.activeElement.id : "";
   el.innerHTML = `
-    <div class="job-head" data-action="toggle">
+    <div class="job-head" data-action="toggle" role="button" tabindex="0" aria-expanded="${open}">
       <span class="badge ${job.status}">${STATUS[job.status]}</span>
       <span class="job-title" title="${esc(job.request)}">${esc(job.request)}</span>
       <span class="job-time">${fmtTime(job.createdAt)}</span>
@@ -108,6 +110,11 @@ function renderJob(el, job) {
     const saved = pinnedScroll.get(pre.dataset.key);
     pre.scrollTop = saved == null ? pre.scrollHeight : saved;
   });
+  for (const [id, v] of typed) {
+    const i = el.querySelector(`#${CSS.escape(id)}`);
+    if (i) i.type === "checkbox" ? (i.checked = v) : (i.value = v);
+  }
+  if (focusedId) el.querySelector(`#${CSS.escape(focusedId)}`)?.focus();
 }
 
 function jobBody(job) {
@@ -384,10 +391,17 @@ function resultSection(job) {
 
 // ---- actions --------------------------------------------------------------
 
+let submitting = false;
 async function submit() {
   const text = input.value.trim();
-  if (!text) return;
-  const id = await call("submit_request", { text });
+  if (!text || submitting) return;
+  submitting = true;
+  let id;
+  try {
+    id = await call("submit_request", { text });
+  } finally {
+    submitting = false;
+  }
   state.history = [text, ...state.history.filter((h) => h !== text)].slice(0, 30);
   localStorage.setItem("history", JSON.stringify(state.history));
   state.historyPos = -1;
@@ -398,6 +412,13 @@ async function submit() {
 }
 
 const respond = (jobId, response) => call("respond", { jobId, response });
+
+jobsEl.addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.classList?.contains("job-head")) {
+    e.preventDefault();
+    e.target.click();
+  }
+});
 
 jobsEl.addEventListener("click", async (e) => {
   const t = e.target.closest("[data-action]");
@@ -410,6 +431,7 @@ jobsEl.addEventListener("click", async (e) => {
       state.expanded = state.expanded === id ? null : id;
       renderAll();
       for (const el of jobsEl.querySelectorAll(".job")) renderJob(el, state.jobs.get(el.dataset.id));
+      jobsEl.querySelector(`.job[data-id="${CSS.escape(id)}"] .job-head`)?.focus();
       break;
     case "cancel":
       await call("cancel_job", { jobId: id });
@@ -450,10 +472,12 @@ jobsEl.addEventListener("click", async (e) => {
       break;
     case "save-llm": {
       const q = (k) => jobEl.querySelector(`#${k}-${CSS.escape(id)}`).value.trim();
+      const [url, model, key] = [q("llm-url"), q("llm-model"), q("llm-key")];
       const v = await call("get_settings");
-      const settings = { ...v.settings, llm: { ...v.settings.llm, baseUrl: q("llm-url") || v.settings.llm.baseUrl, model: q("llm-model") || v.settings.llm.model } };
-      await call("save_settings", { settings });
-      if (q("llm-key")) await call("set_llm_key", { key: q("llm-key") });
+      const settings = { ...v.settings, llm: { ...v.settings.llm, baseUrl: url || v.settings.llm.baseUrl, model: model || v.settings.llm.model } };
+      const warning = await call("save_settings", { settings });
+      if (warning) toast(warning);
+      if (key) await call("set_llm_key", { key });
       await respond(id, { type: "retry" });
       break;
     }
@@ -927,10 +951,10 @@ $("#settings-save").addEventListener("click", async () => {
     browser: $("#browser-choice").value === "custom" ? $("#browser-path").value.trim() || "auto" : $("#browser-choice").value,
   };
   try {
-    await invoke("save_settings", { settings });
+    const warning = await invoke("save_settings", { settings });
     await invoke("set_autostart", { enabled: $("#autostart").checked });
-    $("#settings-msg").textContent = "저장했습니다";
     showSettings();
+    $("#settings-msg").textContent = warning ? `저장했습니다. ${warning}` : "저장했습니다";
   } catch (e) {
     $("#settings-msg").textContent = String(e);
   }
@@ -980,9 +1004,17 @@ document.querySelector(".about").addEventListener("click", (e) => {
 
 // ---- events ---------------------------------------------------------------
 
+const samePrompt = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const isStale = (job, prev) => prev?.revision != null && job.revision != null && job.revision < prev.revision;
+
 function upsert(job) {
   const isNew = !state.jobs.has(job.id);
   const prev = state.jobs.get(job.id);
+  if (isStale(job, prev)) return;
+  if (!samePrompt(prev?.prompt, job.prompt)) {
+    delete state.approvals[job.id];
+    delete state.repoChoice[job.id];
+  }
   state.jobs.set(job.id, job);
   // Bring forward a job that just started waiting for the user.
   if (job.prompt && !prev?.prompt && state.expanded !== job.id) {
@@ -1005,16 +1037,25 @@ function upsert(job) {
   }
 }
 
-async function reload() {
-  const jobs = await invoke("list_jobs");
+let reloading = null;
+function reload() {
+  reloading ??= doReload().finally(() => (reloading = null));
+  return reloading;
+}
+
+async function doReload() {
+  const jobs = (await invoke("list_jobs")).map((j) => {
+    const cur = state.jobs.get(j.id);
+    return isStale(j, cur) ? cur : j;
+  });
   state.jobs = new Map(jobs.map((j) => [j.id, j]));
   state.order = jobs.map((j) => j.id);
   if (state.expanded && !state.jobs.has(state.expanded)) state.expanded = null;
   // Open the job that needs the user, else the newest running one.
   const needy = jobs.find((j) => j.status === "needsInput" || j.status === "awaitingApproval") || jobs.find(isActive);
   if (needy && !state.expanded) state.expanded = needy.id;
-  jobsEl.innerHTML = "";
   renderAll();
+  for (const el of jobsEl.querySelectorAll(".job")) renderJob(el, state.jobs.get(el.dataset.id));
 }
 
 listen("job-updated", (e) => upsert(e.payload));

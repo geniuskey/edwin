@@ -112,6 +112,12 @@ fn show_launcher(app: &AppHandle) {
     let _ = w.unminimize();
     let _ = w.show();
     let _ = w.set_focus();
+    // Already focused windows get no new Focused(true) event.
+    if w.is_focused().unwrap_or(false)
+        && let Some(state) = app.try_state::<AppState>()
+    {
+        state.focused_since_show.store(true, Ordering::SeqCst);
+    }
     let _ = app.emit("launcher-shown", ());
 }
 
@@ -266,7 +272,7 @@ struct SkillList {
     dir: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_skills(state: tauri::State<'_, AppState>) -> SkillList {
     let ctx = state.jobs.context();
     if let Some(d) = &ctx.skills_dir {
@@ -325,7 +331,7 @@ struct SettingsView {
     autostart: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsView {
     let ctx = state.jobs.context();
     SettingsView {
@@ -349,18 +355,36 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
         .map_err(|e| format!("자동 시작을 바꿀 수 없습니다: {e}"))
 }
 
+/// "auto", "edge", "chrome", or a path to msedge.exe / chrome.exe: the setting
+/// is launched as a program, so nothing else may go there.
+fn is_allowed_browser(pref: &str) -> bool {
+    let pref = pref.trim();
+    if pref.is_empty() || ["auto", "edge", "chrome"].contains(&pref) {
+        return true;
+    }
+    std::path::Path::new(pref)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| ["msedge.exe", "chrome.exe"].iter().any(|x| n.eq_ignore_ascii_case(x)))
+}
+
+/// Saves the settings even when the hotkey cannot be registered; that failure
+/// comes back as a warning (`Ok(Some(..))`).
 #[tauri::command]
 fn save_settings(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     settings: Settings,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     edwin_core::llm::parse_headers(&settings.llm.headers).map_err(|e| format!("추가 헤더: {e}"))?;
-    let hotkey_changed = state.hotkey.lock().unwrap().as_deref() != Some(settings.hotkey.as_str());
-    let roots_changed = state.jobs.context().settings().scan_roots != settings.scan_roots;
-    if hotkey_changed {
-        register_hotkey(&app, &settings.hotkey)?;
+    if !is_allowed_browser(&settings.browser) {
+        return Err("브라우저는 Edge(msedge.exe)나 Chrome(chrome.exe)만 지정할 수 있습니다".into());
     }
+    let previous = state.jobs.context().settings();
+    let hotkey_changed = previous.hotkey != settings.hotkey
+        || state.hotkey.lock().unwrap().as_deref() != Some(settings.hotkey.as_str());
+    let roots_changed = previous.scan_roots != settings.scan_roots;
+    let hotkey = settings.hotkey.clone();
     state
         .jobs
         .context()
@@ -369,7 +393,11 @@ fn save_settings(
     if roots_changed {
         refresh_repos(&app, std::time::Duration::ZERO);
     }
-    Ok(())
+    Ok(if hotkey_changed {
+        register_hotkey(&app, &hotkey).err()
+    } else {
+        None
+    })
 }
 
 #[derive(Serialize)]
@@ -528,7 +556,12 @@ async fn pick_folder(app: AppHandle) -> Option<String> {
         .ok()
         .flatten();
     state.pinned.store(false, Ordering::SeqCst);
-    show_launcher(&app);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_focus();
+        if w.is_focused().unwrap_or(false) {
+            state.focused_since_show.store(true, Ordering::SeqCst);
+        }
+    }
     picked
         .and_then(|p| p.into_path().ok())
         .map(|p| p.display().to_string())
@@ -544,11 +577,28 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Open a log file or folder Edwin itself wrote or was pointed at.
+/// Open a job log or the personal skills folder; nothing else.
 #[tauri::command]
-fn open_path(app: AppHandle, path: String) -> Result<(), String> {
+fn open_path(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    let ctx = state.jobs.context();
+    let target = std::fs::canonicalize(&path).map_err(|_| "파일을 찾을 수 없습니다".to_string())?;
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    let is_log = canon(&ctx.log_dir).is_some_and(|d| target.starts_with(&d))
+        && target.extension().is_some_and(|e| e.eq_ignore_ascii_case("log"));
+    let is_skills = ctx
+        .skills_dir
+        .as_deref()
+        .and_then(canon)
+        .is_some_and(|d| target == d);
+    if !(is_log || is_skills) {
+        return Err("Edwin이 만든 로그나 스킬 폴더만 열 수 있습니다".into());
+    }
     app.opener()
-        .open_path(path, None::<&str>)
+        .open_path(target.display().to_string(), None::<&str>)
         .map_err(|e| e.to_string())
 }
 
