@@ -113,17 +113,115 @@ impl Guide {
         if !matches!(start.scheme(), "http" | "https") {
             return Err("start는 http 또는 https 주소여야 합니다".into());
         }
+        for c in &self.capture {
+            if let Some(u) = &c.url {
+                check_regex(u, "capture.url")?;
+            }
+        }
+        for (i, s) in self.steps.iter().enumerate() {
+            let at = |e: String| format!("{}번째 단계: {e}", i + 1);
+            if let Some(p) = &s.page {
+                check_regex(p, "page").map_err(at)?;
+            }
+            for c in [&s.done, &s.skip].into_iter().flatten() {
+                c.validate().map_err(at)?;
+            }
+        }
         Ok(())
     }
 }
 
-/// "어떻게", "방법", "가이드": the user wants to learn, not to have it done.
+impl Condition {
+    fn validate(&self) -> Result<(), String> {
+        if *self == Condition::default() {
+            return Err("빈 조건이 있습니다".into());
+        }
+        if let Some(u) = &self.url {
+            check_regex(u, "url")?;
+        }
+        for c in &self.any {
+            c.validate()?;
+        }
+        if let Some(c) = &self.not {
+            c.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Check a JavaScript regular expression with Rust's syntax. Look-around,
+/// which Rust lacks, is checked as a plain group.
+fn check_regex(re: &str, what: &str) -> Result<(), String> {
+    let plain = ["(?<=", "(?<!", "(?=", "(?!"]
+        .iter()
+        .fold(re.to_string(), |s, look| s.replace(look, "(?:"));
+    Regex::new(&plain)
+        .map(|_| ())
+        .map_err(|e| format!("{what} 정규식 오류: {re} ({e})"))
+}
+
+/// "어떻게", "방법", "가이드", "하는 법": the user wants to learn, not to have it done.
 static GUIDANCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(가이드|튜토리얼|tutorial|guide|안내|알려|가르쳐|배우|배워|익히|어떻게|방법|는\s*법|하는\s*거|how\s+to|따라\s*하)")
+    Regex::new(r"(?i)(가이드|튜토리얼|tutorial|\bguide|가르쳐|배우|배워|익히|어떻게|방법|는\s*법|법\s*(을\s*)?알려|how\s+to|따라\s*하)")
         .unwrap()
+});
+
+/// Words of a task to be done for the user ("실패한 … 알려줘", "요약해줘").
+static TASK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(실패|모아|요약|조회|찾아|검색해|정리해|빌드해|빌드할\s*수|분석해|목록|내역|현황)",
+    )
+    .unwrap()
 });
 
 /// The request asks to be taught rather than to have it done.
 pub fn asks_for_guidance(text: &str) -> bool {
-    GUIDANCE.is_match(text)
+    GUIDANCE.is_match(text) && !TASK.is_match(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guidance_words() {
+        for t in [
+            "GitHub에 저장소 만드는 법 알려줘",
+            "Pages 설정법 알려줘",
+            "Actions 어떻게 써?",
+            "깃허브 레포 생성 가이드",
+            "how to create a repo",
+        ] {
+            assert!(asks_for_guidance(t), "{t}");
+        }
+        for t in [
+            "이번 주 실패한 Actions 알려줘",
+            "이 웹사이트 요약해서 알려줘",
+            "저장소 목록 알려줘",
+            "날씨 알려줘",
+            "FolderAI를 빌드할 수 있게 방법을 찾아줘",
+        ] {
+            assert!(!asks_for_guidance(t), "{t}");
+        }
+    }
+
+    fn guide(json: &str) -> Result<(), String> {
+        serde_json::from_str::<Guide>(json).unwrap().validate()
+    }
+
+    #[test]
+    fn validates_regexes_and_conditions() {
+        let base = |step: &str| {
+            format!(r#"{{"id":"g","title":"t","start":"https://x.example/","steps":[{step}]}}"#)
+        };
+        guide(&base(
+            r#"{"title":"a","page":"^https://x\\.example/(?!new)(?<o>[^/]+)","done":{"any":[{"url":"/a"},{"text":"b"}]}}"#,
+        ))
+        .unwrap();
+        assert!(guide(&base(r#"{"title":"a","page":"(unclosed"}"#)).is_err());
+        assert!(guide(&base(r#"{"title":"a","done":{}}"#)).is_err());
+        assert!(guide(&base(r#"{"title":"a","skip":{"not":{}}}"#)).is_err());
+        assert!(guide(&base(r#"{"title":"a","done":{"any":[{}]}}"#)).is_err());
+        assert!(guide(&base(r#"{"title":"a","done":{"url":"["}}"#)).is_err());
+    }
 }

@@ -5,7 +5,7 @@ edwin:
   title: GitHub Pages로 웹사이트 게시하기
   kind: guide
   match:
-    - "pages|페이지스|(깃허브|github|깃헙)\\s*페이지|웹\\s*사이트|홈페이지|사이트\\s*(게시|배포|공개)|정적\\s*사이트"
+    - "(^|[^a-z])pages([^a-z]|$)|페이지스|(깃허브|github|깃헙)\\s*페이지|웹\\s*사이트|홈페이지|사이트\\s*(게시|배포|공개)|정적\\s*사이트"
   examples:
     - GitHub Pages 설정하는 방법
     - 깃허브 페이지로 웹사이트 올리는 법

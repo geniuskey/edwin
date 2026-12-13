@@ -303,4 +303,7 @@ pub struct Job {
     pub result: Option<JobResult>,
     /// Final one-line message (success, failure reason, cancellation).
     pub summary: Option<String>,
+    /// Grows with every change, so the UI can drop events older than what it shows.
+    #[serde(default)]
+    pub revision: u64,
 }

@@ -7,6 +7,8 @@ use crate::model::*;
 use crate::shell::RunError;
 use crate::skill::Skill;
 use chrono::Local;
+use futures::FutureExt;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -15,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 /// Receives every job change; the app forwards them to the UI.
 pub trait EventSink: Send + Sync + 'static {
     fn job_updated(&self, job: &Job, previous: JobStatus);
+    /// Finished jobs were dropped from the list (the oldest, past the limit).
+    fn jobs_removed(&self, _ids: &[String]) {}
 }
 
 const MAX_KEPT_JOBS: usize = 30;
@@ -105,8 +109,10 @@ impl JobManager {
             applied_changes: vec![],
             result: None,
             summary: None,
+            revision: 0,
         };
         let cancel = CancellationToken::new();
+        let mut removed = vec![];
         {
             let mut jobs = self.inner.jobs.lock().unwrap();
             jobs.insert(
@@ -120,12 +126,13 @@ impl JobManager {
             // Forget the oldest finished jobs.
             while jobs.len() > MAX_KEPT_JOBS {
                 match jobs.iter().rposition(|e| e.job.status.is_finished()) {
-                    Some(i) => {
-                        jobs.remove(i);
-                    }
+                    Some(i) => removed.push(jobs.remove(i).job.id),
                     None => break,
                 }
             }
+        }
+        if !removed.is_empty() {
+            self.inner.sink.jobs_removed(&removed);
         }
         self.inner.sink.job_updated(&job, JobStatus::Planning);
         let jc = JobCtx {
@@ -135,10 +142,25 @@ impl JobManager {
         };
         let request = job.request.clone();
         tokio::spawn(async move {
-            let outcome = match skill {
-                Some(s) => run_skill(&jc, &request, s).await,
-                None => run(&jc, &request).await,
+            let work = async {
+                match skill {
+                    Some(s) => run_skill(&jc, &request, s).await,
+                    None => run(&jc, &request).await,
+                }
             };
+            let outcome = AssertUnwindSafe(work)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|panic| {
+                    let why = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    Err(JobError::Failed(format!(
+                        "내부 오류로 작업이 중단되었습니다: {why}"
+                    )))
+                });
             jc.finish(outcome);
         });
         id
@@ -229,6 +251,7 @@ impl JobCtx {
             };
             let prev = e.job.status;
             f(&mut e.job);
+            e.job.revision += 1;
             (e.job.clone(), prev)
         };
         self.inner.sink.job_updated(&snapshot, prev);
@@ -494,5 +517,71 @@ async fn run_skill(jc: &JobCtx, request: &str, skill: Skill) -> JobResultT<Strin
             crate::guide_job::run(jc, g).await
         }
         _ => crate::browser_job::run(jc, request, Some(&skill)).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{MemoryStore, Settings};
+
+    #[derive(Default)]
+    struct Sink {
+        removed: Mutex<Vec<String>>,
+        revisions: Mutex<Vec<u64>>,
+    }
+
+    impl EventSink for Sink {
+        fn job_updated(&self, job: &Job, _previous: JobStatus) {
+            self.revisions.lock().unwrap().push(job.revision);
+        }
+        fn jobs_removed(&self, ids: &[String]) {
+            self.removed.lock().unwrap().extend_from_slice(ids);
+        }
+    }
+
+    #[tokio::test]
+    async fn prunes_with_an_event_and_counts_revisions() {
+        let settings = Settings {
+            use_llm: false,
+            ..Settings::default()
+        };
+        let ctx = Arc::new(Context::new(
+            settings,
+            None,
+            Arc::new(MemoryStore::default()),
+            std::env::temp_dir(),
+        ));
+        let sink = Arc::new(Sink::default());
+        let m = JobManager::new(ctx, sink.clone());
+        let first = m.submit("아무 뜻 없는 요청");
+        for _ in 0..200 {
+            if m.get(&first).is_some_and(|j| j.status.is_finished()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(m.get(&first).unwrap().status.is_finished());
+        let revisions = sink.revisions.lock().unwrap().clone();
+        assert!(revisions.windows(2).all(|w| w[0] < w[1]), "{revisions:?}");
+        assert_eq!(m.get(&first).unwrap().revision, *revisions.last().unwrap());
+        {
+            let mut jobs = m.inner.jobs.lock().unwrap();
+            let template = jobs[0].job.clone();
+            for i in 0..MAX_KEPT_JOBS {
+                let mut job = template.clone();
+                job.id = format!("old-{i}");
+                jobs.push(Entry {
+                    job,
+                    cancel: CancellationToken::new(),
+                    reply: None,
+                });
+            }
+        }
+        m.submit("아무 뜻 없는 요청");
+        assert_eq!(
+            *sink.removed.lock().unwrap(),
+            ["old-29".to_string(), "old-28".to_string()]
+        );
     }
 }

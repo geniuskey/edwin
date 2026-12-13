@@ -58,9 +58,8 @@ fn key(path: &Path) -> String {
 impl RepoIndex {
     pub fn new(usage_path: Option<PathBuf>) -> Arc<Self> {
         let usage = usage_path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .as_deref()
+            .and_then(|p| crate::settings::read_json(p).0)
             .unwrap_or_default();
         Arc::new(Self {
             state: Mutex::new(State {
@@ -127,10 +126,10 @@ impl RepoIndex {
             s.usage.clone()
         };
         if let Some(p) = &self.usage_path {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(p, serde_json::to_string(&usage).unwrap_or_default());
+            let _ = crate::settings::write_atomic(
+                p,
+                serde_json::to_string(&usage).unwrap_or_default().as_bytes(),
+            );
         }
     }
 
@@ -172,9 +171,17 @@ impl RepoIndex {
 }
 
 fn short_dir(path: &Path) -> String {
+    short_dir_in(path, dirs::home_dir().as_deref())
+}
+
+fn short_dir_in(path: &Path, home: Option<&Path>) -> String {
     let parent = path.parent().unwrap_or(path).display().to_string();
-    match dirs::home_dir().map(|h| h.display().to_string()) {
-        Some(h) if parent.len() >= h.len() && parent[..h.len()].eq_ignore_ascii_case(&h) => {
+    match home.map(|h| h.display().to_string()) {
+        Some(h)
+            if parent
+                .get(..h.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&h)) =>
+        {
             format!("~{}", &parent[h.len()..])
         }
         _ => parent,
@@ -456,6 +463,19 @@ mod tests {
         assert_eq!(idx.search("api", 2)[0].name, "api-server");
         idx.record_open(Path::new("/r/api-client"));
         assert_eq!(idx.search("api", 2)[0].name, "api-client");
+    }
+
+    #[test]
+    fn shortens_home_without_splitting_chars() {
+        let home = Path::new("D:/프로젝트");
+        assert_eq!(
+            short_dir_in(Path::new("D:/프로젝트/앱/repo"), Some(home)),
+            "~/앱"
+        );
+        assert_eq!(
+            short_dir_in(Path::new("C:/가나/repo"), Some(Path::new("C:/ab"))),
+            "C:/가나"
+        );
     }
 
     #[test]

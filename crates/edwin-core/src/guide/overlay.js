@@ -5,6 +5,14 @@
 (() => {
   if (globalThis.__edwinGuide) return;
 
+  const stored = (key) => {
+    try {
+      return JSON.parse(sessionStorage.getItem(key) || "null");
+    } catch {
+      return null;
+    }
+  };
+
   const S = {
     key: null,
     guide: null,
@@ -14,7 +22,7 @@
     view: null, // last rendered signature
     events: [],
     scrolled: -1, // step whose target was scrolled into view
-    minimized: sessionStorage.getItem("edwin-guide-min") === "1",
+    minimized: stored("edwin-guide-min") === 1,
     host: null,
     root: null,
     els: {},
@@ -22,7 +30,7 @@
     target: null,
     confettiUntil: 0,
     // Where the user dragged the bubble: { idx, x, y }, kept for that step only.
-    moved: JSON.parse(sessionStorage.getItem("edwin-guide-pos") || "null"),
+    moved: stored("edwin-guide-pos"),
     dragging: null,
   };
 
@@ -102,16 +110,25 @@
     }
     return null;
   };
-  // Inputs hidden behind custom controls: their label stands in.
-  const findAnyIncludingHidden = (ts) => {
+  // Inputs hidden behind custom controls count too. `only`, when given,
+  // is the kind of element that may match.
+  const findAnyIncludingHidden = (ts, only) => {
     for (const t of [].concat(ts || [])) {
+      let list;
       try {
-        const el = document.querySelector(t.selector || CLICKABLE);
-        if (el) return el;
-      } catch {}
+        list = [...document.querySelectorAll(t.selector || only || CLICKABLE)];
+      } catch {
+        continue;
+      }
+      const want = t.text ? norm(fill(t.text)) : null;
+      const el = list.find(
+        (e) => !(S.host && S.host.contains(e)) && (!only || e.matches(only) || e.isContentEditable) && (!want || label(e).includes(want)),
+      );
+      if (el) return el;
     }
     return null;
   };
+  const EDITABLE = "input,textarea,[contenteditable]:not([contenteditable=false])";
 
   const urlMatch = (re) => {
     try {
@@ -126,8 +143,8 @@
     if (c.url && !urlMatch(c.url)) return false;
     if (c.exists && !findAny(c.exists)) return false;
     if (c.filled) {
-      const el = findAnyIncludingHidden(c.filled);
-      const v = el && (el.value ?? el.textContent);
+      const el = findAnyIncludingHidden(c.filled, EDITABLE);
+      const v = el && (el.isContentEditable ? el.textContent : el.value);
       if (!v || !String(v).trim()) return false;
     }
     if (c.checked) {
@@ -267,7 +284,9 @@
       const ev = b.dataset.ev;
       if (ev === "min" || ev === "restore") {
         S.minimized = ev === "min";
-        sessionStorage.setItem("edwin-guide-min", S.minimized ? "1" : "0");
+        try {
+          sessionStorage.setItem("edwin-guide-min", S.minimized ? "1" : "0");
+        } catch {}
         S.view = null;
         render(S.last);
       } else if (ev === "copy") {
@@ -505,7 +524,7 @@
         if (r.top < 60 || r.bottom > innerHeight - 60) target.scrollIntoView({ block: "center", behavior: "smooth" });
       }
       const done = !!step.done && onPage && holds(step.done);
-      const skip = !!step.skip && holds(step.skip);
+      const skip = !!step.skip && onPage && holds(step.skip);
       if (celebrate && !(S.view && JSON.parse(S.view)[3])) confetti(S.idx === S.guide.steps.length - 1);
       render({ onPage, celebrate: !!celebrate, waiting: !!step.done });
       const events = S.events;

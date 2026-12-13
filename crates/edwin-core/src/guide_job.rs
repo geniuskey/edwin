@@ -20,7 +20,8 @@ fn step_id(i: usize) -> String {
     format!("guide-{i}")
 }
 
-/// Replace `{name}` with captured values; None while one is missing.
+/// Replace `{name}` with captured values, percent-encoded; None while one
+/// is missing.
 fn fill(template: &str, vars: &Map<String, Value>) -> Option<String> {
     let mut out = String::new();
     let mut rest = template;
@@ -30,11 +31,25 @@ fn fill(template: &str, vars: &Map<String, Value>) -> Option<String> {
         };
         out.push_str(&rest[..start]);
         let key = &rest[start + 1..start + len];
-        out.push_str(vars.get(key)?.as_str()?);
+        for b in vars.get(key)?.as_str()?.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
         rest = &rest[start + len + 1..];
     }
     out.push_str(rest);
     Some(out)
+}
+
+/// The page a step's `goto` leads to, only on the host the guide starts on.
+fn goto_url(template: &str, vars: &Map<String, Value>, start: &str) -> Option<String> {
+    let url = reqwest::Url::parse(&fill(template, vars)?).ok()?;
+    let start = reqwest::Url::parse(start).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.host_str() == start.host_str())
+        .then(|| url.to_string())
 }
 
 pub async fn run(jc: &JobCtx, guide: Guide) -> JobResultT<String> {
@@ -219,7 +234,7 @@ async fn tour(
                         if let Some(url) = guide.steps[idx]
                             .goto
                             .as_deref()
-                            .and_then(|u| fill(u, &vars))
+                            .and_then(|u| goto_url(u, &vars, &guide.start))
                         {
                             browser.execute("navigate", &json!({"url": url})).await;
                         }
@@ -272,5 +287,21 @@ mod tests {
         );
         assert_eq!(fill("https://x/{missing}", &v), None);
         assert_eq!(fill("no vars", &v).as_deref(), Some("no vars"));
+    }
+
+    #[test]
+    fn goto_stays_on_the_guide_host() {
+        let start = "https://github.com/";
+        let mut v = Map::new();
+        v.insert("owner".into(), json!("me"));
+        v.insert("repo".into(), json!("../../x?y=1#z"));
+        assert_eq!(
+            goto_url("https://github.com/{owner}/{repo}/settings", &v, start).as_deref(),
+            Some("https://github.com/me/..%2F..%2Fx%3Fy%3D1%23z/settings")
+        );
+        v.insert("owner".into(), json!("evil.example"));
+        assert_eq!(goto_url("https://{owner}/x", &v, start), None);
+        assert_eq!(goto_url("https://evil.example/", &v, start), None);
+        assert_eq!(goto_url("javascript:alert(1)", &v, start), None);
     }
 }

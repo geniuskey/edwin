@@ -7,6 +7,7 @@ use crate::guide::{self, Guide};
 use regex::Regex;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -116,6 +117,8 @@ pub struct Skill {
     pub references: Vec<String>,
     /// For `kind: guide`.
     pub guide: Option<Guide>,
+    /// `meta.keywords`, compiled.
+    matchers: Vec<Regex>,
 }
 
 /// A skill as listed in the launcher.
@@ -196,12 +199,7 @@ impl Skill {
 
     /// Every `match` expression matches `text`.
     fn matches(&self, text: &str) -> bool {
-        !self.meta.keywords.is_empty()
-            && self
-                .meta
-                .keywords
-                .iter()
-                .all(|k| Regex::new(&format!("(?i){k}")).is_ok_and(|r| r.is_match(text)))
+        !self.matchers.is_empty() && self.matchers.iter().all(|r| r.is_match(text))
     }
 
     /// The rules pick this skill for `text`.
@@ -222,7 +220,7 @@ impl Skill {
                 self.references.join(", ")
             ));
         }
-        std::fs::read_to_string(dir.join(&path)).map_err(|e| e.to_string())
+        read_limited(&dir.join(&path), MAX_FILE)
     }
 
     fn validate(&mut self, folder: Option<&str>) -> Result<(), String> {
@@ -244,9 +242,7 @@ impl Skill {
         if let Some(v) = &self.meta.version {
             semver::Version::parse(v).map_err(|_| format!("version({v})이 semver가 아닙니다"))?;
         }
-        for k in &self.meta.keywords {
-            Regex::new(k).map_err(|e| format!("match 정규식 오류: {k} ({e})"))?;
-        }
+        self.matchers = compile_keywords(&self.meta.keywords)?;
         if let Some(tools) = &self.meta.tools {
             if let Some(t) = tools.iter().find(|t| *t != BROWSER && *t != BROWSER_READ) {
                 return Err(format!("알 수 없는 tools 항목: {t}"));
@@ -295,6 +291,41 @@ impl Skill {
         }
         Ok(())
     }
+}
+
+/// `match` expressions, case ignored. One that matches anything is refused.
+fn compile_keywords(keywords: &[String]) -> Result<Vec<Regex>, String> {
+    keywords
+        .iter()
+        .map(|k| {
+            let r = Regex::new(&format!("(?i){k}"))
+                .map_err(|e| format!("match 정규식 오류: {k} ({e})"))?;
+            if r.is_match("") {
+                return Err(format!("match 정규식이 빈 문자열에도 맞습니다: {k}"));
+            }
+            Ok(r)
+        })
+        .collect()
+}
+
+/// Read a text file of at most `limit` bytes; symbolic links are refused.
+fn read_limited(path: &Path, limit: u64) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{name}: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{name}이 심볼릭 링크입니다"));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(limit + 1).read_to_string(&mut text))
+        .map_err(|e| format!("{name}: {e}"))?;
+    if text.len() as u64 > limit {
+        return Err(format!("{name}이 {}KiB보다 큽니다", limit / 1024));
+    }
+    Ok(text)
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -350,6 +381,7 @@ fn parse(
         dir,
         references,
         guide,
+        matchers: vec![],
     };
     skill.validate(folder).map_err(|e| (e, owner))?;
     Ok(skill)
@@ -393,13 +425,13 @@ fn list_files(dir: &Path) -> Result<Vec<String>, String> {
 
 fn load_folder(dir: &Path, source: Source) -> Result<Skill, (String, Option<String>)> {
     let files = list_files(dir).map_err(|e| (e, None))?;
-    let text = std::fs::read_to_string(dir.join("SKILL.md")).map_err(|e| (e.to_string(), None))?;
+    let text = read_limited(&dir.join("SKILL.md"), MAX_SKILL_MD).map_err(|e| (e, None))?;
     let guide_json = files
         .iter()
         .any(|f| f == "guide.json")
-        .then(|| std::fs::read_to_string(dir.join("guide.json")))
+        .then(|| read_limited(&dir.join("guide.json"), MAX_FILE))
         .transpose()
-        .map_err(|e| (format!("guide.json: {e}"), None))?;
+        .map_err(|e| (e, None))?;
     let references = files
         .into_iter()
         .filter(|f| f.starts_with("references/"))
@@ -417,9 +449,10 @@ fn load_folder(dir: &Path, source: Source) -> Result<Skill, (String, Option<Stri
 
 /// A guide file from the old guides folder, as a guide skill.
 fn from_legacy_guide(path: &Path) -> Result<Skill, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let text = read_limited(path, MAX_FILE)?;
     let mut g: Guide = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     g.validate()?;
+    let matchers = compile_keywords(&g.keywords)?;
     if g.site.is_empty() {
         g.site = host_of(&g.start).unwrap_or_default();
     }
@@ -437,6 +470,7 @@ fn from_legacy_guide(path: &Path) -> Result<Skill, String> {
         dir: None,
         references: vec![],
         guide: Some(g),
+        matchers,
     })
 }
 
@@ -460,18 +494,32 @@ fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-fn add(skills: &mut Vec<Skill>, s: Skill) {
+/// Add `s`, replacing a skill of the same name; replacing a built-in one is
+/// reported in `errors` so it is not missed.
+fn add(skills: &mut Vec<Skill>, errors: &mut Vec<String>, s: Skill) {
+    if s.source != Source::BuiltIn
+        && skills
+            .iter()
+            .any(|x| x.name == s.name && x.source == Source::BuiltIn)
+    {
+        let from = s
+            .dir
+            .as_ref()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| s.name.clone());
+        errors.push(format!("{from}: 내장 스킬 {}을(를) 대체합니다", s.name));
+    }
     skills.retain(|x| x.name != s.name);
     skills.push(s);
 }
 
 fn load_dir(skills: &mut Vec<Skill>, errors: &mut Vec<String>, dir: &Path, source: Source) {
     for path in sorted_entries(dir) {
-        if !path.join("SKILL.md").is_file() {
+        if std::fs::symlink_metadata(path.join("SKILL.md")).is_err() {
             continue;
         }
         match load_folder(&path, source) {
-            Ok(s) => add(skills, s),
+            Ok(s) => add(skills, errors, s),
             Err((e, Some(o))) => errors.push(format!("{}: {e} (문의: {o})", path.display())),
             Err((e, None)) => errors.push(format!("{}: {e}", path.display())),
         }
@@ -493,7 +541,7 @@ pub fn catalog(dirs: &Dirs) -> (Vec<Skill>, Vec<String>) {
             Some(name),
         )
         .expect("built-in skill");
-        add(&mut skills, s);
+        add(&mut skills, &mut errors, s);
     }
     for dir in dirs.team {
         load_dir(&mut skills, &mut errors, dir, Source::Team);
@@ -507,7 +555,7 @@ pub fn catalog(dirs: &Dirs) -> (Vec<Skill>, Vec<String>) {
                 continue;
             }
             match from_legacy_guide(&path) {
-                Ok(s) => add(&mut skills, s),
+                Ok(s) => add(&mut skills, &mut errors, s),
                 Err(e) => errors.push(format!("{}: {e}", path.display())),
             }
         }
@@ -602,6 +650,15 @@ references/rooms.md를 읽는다.
         // Not asking for guidance, or no skill for it.
         assert_eq!(pick("GitHub에 저장소 만들어줘"), None);
         assert_eq!(pick("날씨 알려줘"), None);
+        // Tasks to be done, and words that only contain a keyword.
+        assert_eq!(pick("이번 주 실패한 Actions 알려줘"), None);
+        assert_eq!(pick("이 웹사이트 요약해서 알려줘"), None);
+        assert_eq!(pick("이번 달 리포트 새로 만드는 법 알려줘"), None);
+        assert_eq!(pick("weekly report 만드는 법 알려줘"), None);
+        assert_eq!(pick("news 페이지 만드는 법 알려줘"), None);
+        assert_eq!(pick("transactions 정리하는 방법 알려줘"), None);
+        assert_eq!(pick("새 repo 만드는 법 알려줘"), Some("github-new-repo"));
+        assert_eq!(pick("CI를 처음 설정하는 방법"), Some("github-actions"));
         for s in &skills {
             for e in &s.meta.examples {
                 assert_eq!(pick(e), Some(s.name.as_str()), "{e}");
@@ -646,8 +703,13 @@ references/rooms.md를 읽는다.
         for d in [&team, &user, &guides] {
             std::fs::remove_dir_all(d).ok();
         }
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("shell") && errors[0].contains("문의: 팀"));
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("shell") && e.contains("문의: 팀"))
+        );
+        assert!(errors.iter().any(|e| e.contains("내장 스킬 github-pages")));
         let names: Vec<_> = skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
@@ -686,6 +748,34 @@ references/rooms.md를 읽는다.
     }
 
     #[test]
+    fn refuses_large_skill_md() {
+        let dir = temp_dir();
+        write(
+            &dir,
+            "big/SKILL.md",
+            &format!(
+                "---\nname: big\ndescription: d\n---\n{}",
+                "x".repeat(MAX_SKILL_MD as usize)
+            ),
+        );
+        let r = load_folder(&dir.join("big"), Source::User);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(r.unwrap_err().0.contains("KiB"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_skill_md() {
+        let dir = temp_dir();
+        write(&dir, "real.md", ROOMS);
+        std::fs::create_dir_all(dir.join("room-booking")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real.md"), dir.join("room-booking/SKILL.md")).unwrap();
+        let r = load_folder(&dir.join("room-booking"), Source::User);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(r.unwrap_err().0.contains("심볼릭"));
+    }
+
+    #[test]
     fn sites() {
         let s = parse(ROOMS, None, Source::User, None, vec![], None).unwrap();
         assert!(s.site_allowed("portal.corp.example.com"));
@@ -707,6 +797,8 @@ references/rooms.md를 읽는다.
         assert!(err(&base("edwin:\n  titel: x\n"), None).contains("titel"));
         assert!(err(&base("extra: 1\n"), None).contains("extra"));
         assert!(err(&base("edwin:\n  match: [\"(\"]\n"), None).contains("정규식"));
+        assert!(err(&base("edwin:\n  match: [\"a|\"]\n"), None).contains("빈 문자열"));
+        assert!(err(&base("edwin:\n  match: [\".*\"]\n"), None).contains("빈 문자열"));
         assert!(err(&base("edwin:\n  version: one\n"), None).contains("semver"));
         assert!(err(&base("edwin:\n  sites: [\"https://a.com\"]\n"), None).contains("sites"));
         assert!(
