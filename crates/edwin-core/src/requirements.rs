@@ -108,7 +108,11 @@ fn range(
 }
 
 fn read(p: &Path) -> Option<String> {
-    std::fs::read_to_string(p).ok()
+    let text = std::fs::read_to_string(p).ok()?;
+    Some(match text.strip_prefix('\u{feff}') {
+        Some(t) => t.to_string(),
+        None => text,
+    })
 }
 
 /// "src-tauri/Cargo.toml" style label relative to the repository root.
@@ -321,25 +325,38 @@ fn detect_rust(root: &Path, d: &Path, p: &mut Profile) {
     let Some(text) = read(&cargo) else { return };
     let src = label(root, &cargo);
     let manifest: Option<toml::Table> = text.parse().ok();
-    let rust_version = manifest.as_ref().and_then(|m| {
-        m.get("package")
-            .and_then(|p| p.get("rust-version"))
-            .or_else(|| {
-                m.get("workspace")
-                    .and_then(|w| w.get("package"))
-                    .and_then(|p| p.get("rust-version"))
+    let root_manifest: Option<toml::Table> = (d != root)
+        .then(|| read(&root.join("Cargo.toml"))?.parse().ok())
+        .flatten();
+    let package_value = |key: &str| {
+        let own = manifest.as_ref()?.get("package").and_then(|p| p.get(key));
+        if let Some(v) = own.and_then(|v| v.as_str()) {
+            return Some(v.to_string());
+        }
+        [manifest.as_ref(), root_manifest.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|m| {
+                m.get("workspace")?
+                    .get("package")?
+                    .get(key)?
+                    .as_str()
+                    .map(str::to_string)
             })
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-    });
-    p.need(
-        Tool::Rust,
-        rust_version.as_deref().and_then(Constraint::at_least),
-        match &rust_version {
-            Some(_) => format!("{src} rust-version"),
-            None => src.clone(),
-        },
-    );
+    };
+    let rust_version = package_value("rust-version");
+    // Without rust-version, the edition still needs a recent enough compiler.
+    let edition_minimum = match package_value("edition").as_deref() {
+        Some("2024") => Some("1.85"),
+        Some("2021") => Some("1.56"),
+        _ => None,
+    };
+    let (minimum, source) = match (&rust_version, edition_minimum) {
+        (Some(v), _) => (Some(v.as_str()), format!("{src} rust-version")),
+        (None, Some(v)) => (Some(v), format!("{src} edition")),
+        (None, None) => (None, src.clone()),
+    };
+    p.need(Tool::Rust, minimum.and_then(Constraint::at_least), source);
 
     for f in ["rust-toolchain.toml", "rust-toolchain"] {
         let path = d.join(f);
@@ -590,18 +607,17 @@ fn detect_java(root: &Path, d: &Path, p: &mut Profile) {
     } else if let Some(g) = gradle {
         let text = read(&g).unwrap_or_default();
         let re = Regex::new(r"(?:languageVersion(?:\.set\()?\s*=?\s*JavaLanguageVersion\.of\((\d+)\)|JavaVersion\.VERSION_(\d+)|sourceCompatibility\s*=\s*['\x22]?(\d+))").unwrap();
-        let ver = re.captures(&text).and_then(|c| {
-            c.iter()
-                .skip(1)
+        // A toolchain asks for exactly that major; the others are minimums.
+        let constraint = re.captures(&text).and_then(|c| match c.get(1) {
+            Some(toolchain) => Constraint::pin(toolchain.as_str(), false),
+            None => c
+                .iter()
+                .skip(2)
                 .flatten()
                 .next()
-                .map(|m| m.as_str().to_string())
+                .and_then(|m| Constraint::at_least(m.as_str())),
         });
-        p.need(
-            Tool::Java,
-            ver.as_deref().and_then(Constraint::at_least),
-            label(root, &g),
-        );
+        p.need(Tool::Java, constraint, label(root, &g));
         let wrapper = d.join("gradlew").exists() || d.join("gradlew.bat").exists();
         if !wrapper {
             p.need(Tool::Gradle, None, label(root, &g));
@@ -803,6 +819,99 @@ mod tests {
         assert_eq!(p.notes.len(), 3, "{:?}", p.notes);
         assert!(safe_version("4.1.0-rc.1+sha") && safe_channel("nightly-2024-01-01"));
         assert!(!safe_version("1.0;x") && !safe_channel("1.80 x") && !safe_channel("--force"));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn rust_workspace_version_and_edition() {
+        let d = tmp();
+        std::fs::create_dir_all(d.join("src-tauri")).unwrap();
+        let rust = |p: &Profile| req(p, Tool::Rust).constraint.clone().unwrap();
+        std::fs::write(
+            d.join("Cargo.toml"),
+            "[package]\nname='root'\nrust-version={ workspace = true }\n[workspace]\nmembers=['src-tauri']\n[workspace.package]\nrust-version='1.80'\n",
+        )
+        .unwrap();
+        let p = analyze(&d);
+        assert!(!rust(&p).matches(&Version::new(1, 79, 0)));
+
+        std::fs::write(
+            d.join("Cargo.toml"),
+            "[workspace]\nmembers=['src-tauri']\n[workspace.package]\nedition='2024'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("src-tauri/Cargo.toml"),
+            "[package]\nname='app'\nedition.workspace=true\n",
+        )
+        .unwrap();
+        let p = analyze(&d);
+        let c = rust(&p);
+        assert!(!c.matches(&Version::new(1, 84, 0)) && c.matches(&Version::new(1, 85, 0)));
+
+        std::fs::write(
+            d.join("src-tauri/Cargo.toml"),
+            "[package]\nname='app'\nedition='2021'\n",
+        )
+        .unwrap();
+        let p = analyze(&d.join("src-tauri"));
+        assert!(!rust(&p).matches(&Version::new(1, 55, 0)));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn gradle_toolchain_is_an_exact_major() {
+        let d = tmp();
+        std::fs::write(
+            d.join("build.gradle.kts"),
+            "java { toolchain { languageVersion.set(JavaLanguageVersion.of(17)) } }",
+        )
+        .unwrap();
+        let p = analyze(&d);
+        let c = req(&p, Tool::Java).constraint.clone().unwrap();
+        assert!(c.matches(&Version::new(17, 0, 9)) && !c.matches(&Version::new(21, 0, 0)));
+        std::fs::write(d.join("build.gradle"), "sourceCompatibility = '17'").unwrap();
+        std::fs::remove_file(d.join("build.gradle.kts")).unwrap();
+        let p = analyze(&d);
+        assert!(
+            req(&p, Tool::Java)
+                .constraint
+                .as_ref()
+                .unwrap()
+                .matches(&Version::new(21, 0, 0))
+        );
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn files_with_a_bom_are_read() {
+        let d = tmp();
+        std::fs::write(
+            d.join("package.json"),
+            "\u{feff}{\"engines\":{\"node\":\">=20\"}}",
+        )
+        .unwrap();
+        std::fs::write(d.join("App.csproj"), "<Project><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>").unwrap();
+        std::fs::write(
+            d.join("global.json"),
+            "\u{feff}{\"sdk\":{\"version\":\"8.0.300\"}}",
+        )
+        .unwrap();
+        let p = analyze(&d);
+        assert!(
+            !req(&p, Tool::Node)
+                .constraint
+                .as_ref()
+                .unwrap()
+                .matches(&Version::new(18, 0, 0))
+        );
+        assert!(
+            !req(&p, Tool::DotNet)
+                .constraint
+                .as_ref()
+                .unwrap()
+                .matches(&Version::new(8, 0, 204))
+        );
         std::fs::remove_dir_all(d).ok();
     }
 

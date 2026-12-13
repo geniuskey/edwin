@@ -448,11 +448,19 @@ async fn apply_change(
         jc.end_step(step_id, StepStatus::Done, what);
         Ok(())
     } else {
-        let why = if failures.is_empty() {
+        let band = profile
+            .requirements
+            .iter()
+            .find(|r| r.tool == Tool::DotNet && change.id == "install-dotnet")
+            .and_then(|r| tools::dotnet_band(r.constraint.as_ref()));
+        let mut why = if failures.is_empty() {
             "설치 후에도 요구 버전을 찾지 못했습니다. 새 터미널에서 다시 확인하거나 PC를 다시 시작해 보세요.".to_string()
         } else {
             format!("실패한 명령: {}", failures.join(", "))
         };
+        if let Some(band) = band {
+            why = format!("{} {why}", tools::dotnet_band_note(band));
+        }
         jc.end_step(step_id, StepStatus::Failed, why.clone());
         Err(JobError::Failed(format!(
             "{} {} 실패: {why}",

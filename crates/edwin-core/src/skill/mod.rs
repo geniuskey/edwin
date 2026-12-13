@@ -344,6 +344,9 @@ fn read_limited(path: &Path, limit: u64) -> Result<String, String> {
     std::fs::File::open(path)
         .and_then(|f| f.take(limit + 1).read_to_string(&mut text))
         .map_err(|e| format!("{name}: {e}"))?;
+    if let Some(t) = text.strip_prefix('\u{feff}') {
+        text = t.to_string();
+    }
     if text.len() as u64 > limit {
         return Err(format!("{name}이 {}KiB보다 큽니다", limit / 1024));
     }
