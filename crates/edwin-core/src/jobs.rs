@@ -35,6 +35,16 @@ struct Inner {
     jobs: Mutex<Vec<Entry>>,
 }
 
+/// How a job decides what to do.
+enum Start {
+    /// Interpret the request with rules and the LLM.
+    Interpret,
+    /// The user picked this skill.
+    Skill(Box<Skill>),
+    /// The user picked this built-in task.
+    Task(Intent),
+}
+
 #[derive(Clone)]
 pub struct JobManager {
     inner: Arc<Inner>,
@@ -76,7 +86,29 @@ impl JobManager {
 
     /// Start a job for `request`. Must be called inside a Tokio runtime.
     pub fn submit(&self, request: &str) -> String {
-        self.spawn(request, None)
+        self.spawn(request, Start::Interpret)
+    }
+
+    /// Start `request` with the skill or built-in task the user picked in the
+    /// launcher, without interpreting it. A guide needs no request.
+    pub fn submit_with(&self, request: &str, name: &str) -> Result<String, String> {
+        let request = request.trim();
+        if let Some(skill) = self.inner.ctx.skill(name) {
+            if skill.is_guide() && request.is_empty() {
+                let title = format!("가이드: {}", skill.title());
+                return Ok(self.spawn(&title, Start::Skill(Box::new(skill))));
+            }
+            if request.is_empty() {
+                return Err("요청을 입력하세요".into());
+            }
+            return Ok(self.spawn(request, Start::Skill(Box::new(skill))));
+        }
+        let intent = intent::for_task(name, request)
+            .ok_or_else(|| format!("스킬 {name}을 찾을 수 없습니다"))?;
+        if request.is_empty() {
+            return Err("요청을 입력하세요".into());
+        }
+        Ok(self.spawn(request, Start::Task(intent)))
     }
 
     /// Start a guide skill directly, without interpreting a request.
@@ -90,10 +122,10 @@ impl JobManager {
             return Err("요청과 함께 실행하는 스킬입니다".into());
         }
         let title = format!("가이드: {}", skill.title());
-        Ok(self.spawn(&title, Some(skill)))
+        Ok(self.spawn(&title, Start::Skill(Box::new(skill))))
     }
 
-    fn spawn(&self, request: &str, skill: Option<Skill>) -> String {
+    fn spawn(&self, request: &str, start: Start) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         let job = Job {
             id: id.clone(),
@@ -147,9 +179,16 @@ impl JobManager {
         let request = job.request.clone();
         tokio::spawn(async move {
             let work = async {
-                match skill {
-                    Some(s) => run_skill(&jc, &request, s).await,
-                    None => run(&jc, &request).await,
+                match start {
+                    Start::Interpret => run(&jc, &request).await,
+                    Start::Skill(s) => {
+                        picked(&jc, &skill_intent(&s));
+                        run_skill(&jc, &request, *s).await
+                    }
+                    Start::Task(intent) => {
+                        picked(&jc, &intent);
+                        dispatch(&jc, &request, intent).await
+                    }
                 }
             };
             let outcome = AssertUnwindSafe(work)
@@ -490,7 +529,7 @@ async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
 
 /// The skill whose rules pick `request`. Agent skills yield to a built-in
 /// task the rules clearly see; guides only match requests to learn.
-fn skill_for_request<'a>(request: &str, skills: &'a [Skill]) -> Option<&'a Skill> {
+pub fn skill_for_request<'a>(request: &str, skills: &'a [Skill]) -> Option<&'a Skill> {
     crate::skill::find_for_request(request, skills)
         .filter(|s| s.is_guide() || !intent::is_builtin_task(request))
 }
@@ -518,10 +557,23 @@ fn finish_interpret(jc: &JobCtx, i: intent::Interpretation, note: &str) -> inten
     i
 }
 
+/// Show what the user picked in the launcher as the job's task.
+fn picked(jc: &JobCtx, intent: &Intent) {
+    let task = intent.task();
+    jc.update(|j| {
+        j.task = task;
+        j.interpreted_by = "user".into();
+    });
+}
+
 async fn run(jc: &JobCtx, request: &str) -> JobResultT<String> {
     let interpretation = interpret(jc, request).await;
     jc.check_cancel()?;
-    match interpretation.intent {
+    dispatch(jc, request, interpretation.intent).await
+}
+
+async fn dispatch(jc: &JobCtx, request: &str, intent: Intent) -> JobResultT<String> {
+    match intent {
         Intent::DevSetup { repo_hint } => crate::setup_job::run(jc, repo_hint).await,
         Intent::ActionsFailures { period } => crate::actions_job::run(jc, period).await,
         Intent::WebTask => crate::browser_job::run(jc, request, None).await,

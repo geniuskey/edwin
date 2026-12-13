@@ -294,7 +294,8 @@ pub struct Job {
     pub task: String,
     /// Where it runs: a repository path, "GitHub: user", "이 PC".
     pub target: Option<String>,
-    /// "llm" or "rules": how the request was interpreted.
+    /// How the task was chosen: "llm" or "rules" interpreted the request,
+    /// "user" picked it in the launcher.
     pub interpreted_by: String,
     pub status: JobStatus,
     pub steps: Vec<Step>,

@@ -4,6 +4,7 @@ description: 로그인 없이 브라우저에서 HTML을 직접 고쳐 보며 �
 edwin:
   title: 첫 웹페이지 만들어 보기
   kind: guide
+  category: 코딩 입문
   version: 1.0.0
   match:
     - "웹\\s*페이지|html|코딩"

@@ -1,6 +1,7 @@
 //! Results shown while the user types: local repositories, matched loosely
 //! and ranked by how often they were opened, plus opening one in an editor,
-//! a terminal or the file manager.
+//! a terminal or the file manager. Skills are searched in [`crate::skill::search`]
+//! with the same matcher and usage log.
 
 use crate::repos::{self, LocalRepo};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,8 @@ pub struct RepoHit {
     pub web_url: Option<String>,
     /// Char indices of `name` that matched, for highlighting.
     pub highlight: Vec<usize>,
+    /// On the scale of skill hits, so both lists can be ordered together.
+    pub score: i32,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -29,19 +32,73 @@ struct Usage {
     last: u64,
 }
 
+/// How often and how recently launcher entries were used, kept in one file.
+/// Repositories are keyed by path, skills by `skill:<name>`.
+pub struct UsageLog {
+    entries: Mutex<HashMap<String, Usage>>,
+    path: Option<PathBuf>,
+}
+
+impl UsageLog {
+    pub fn new(path: Option<PathBuf>) -> Arc<Self> {
+        let entries = path
+            .as_deref()
+            .and_then(|p| crate::settings::read_json(p).0)
+            .unwrap_or_default();
+        Arc::new(Self {
+            entries: Mutex::new(entries),
+            path,
+        })
+    }
+
+    pub fn record(&self, key: &str) {
+        let entries = {
+            let mut e = self.entries.lock().unwrap();
+            let u = e.entry(key.to_string()).or_default();
+            u.count += 1;
+            u.last = now_secs();
+            e.clone()
+        };
+        if let Some(p) = &self.path {
+            let _ = crate::settings::write_atomic(
+                p,
+                serde_json::to_string(&entries)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+        }
+    }
+
+    /// Score added to a used entry: up to 120 for the count, 40 for use
+    /// within a day, 20 within a week. Zero when never used.
+    pub fn boost(&self, key: &str) -> i32 {
+        let Some(u) = self.entries.lock().unwrap().get(key).copied() else {
+            return 0;
+        };
+        let age = now_secs().saturating_sub(u.last);
+        u.count.min(10) as i32 * 12
+            + if age < 86_400 {
+                40
+            } else if age < 7 * 86_400 {
+                20
+            } else {
+                0
+            }
+    }
+}
+
 #[derive(Default)]
 struct State {
     repos: Vec<LocalRepo>,
     scanned_at: Option<Instant>,
     scanning: bool,
     rescan: Option<Vec<PathBuf>>,
-    usage: HashMap<String, Usage>,
 }
 
 /// Repositories found on disk, kept in memory so each keystroke is instant.
 pub struct RepoIndex {
     state: Mutex<State>,
-    usage_path: Option<PathBuf>,
+    usage: Arc<UsageLog>,
 }
 
 fn now_secs() -> u64 {
@@ -57,17 +114,10 @@ fn key(path: &Path) -> String {
 }
 
 impl RepoIndex {
-    pub fn new(usage_path: Option<PathBuf>) -> Arc<Self> {
-        let usage = usage_path
-            .as_deref()
-            .and_then(|p| crate::settings::read_json(p).0)
-            .unwrap_or_default();
+    pub fn new(usage: Arc<UsageLog>) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State {
-                usage,
-                ..State::default()
-            }),
-            usage_path,
+            state: Mutex::new(State::default()),
+            usage,
         })
     }
 
@@ -134,53 +184,37 @@ impl RepoIndex {
     }
 
     pub fn record_open(&self, path: &Path) {
-        let usage = {
-            let mut s = self.state.lock().unwrap();
-            let u = s.usage.entry(key(path)).or_default();
-            u.count += 1;
-            u.last = now_secs();
-            s.usage.clone()
-        };
-        if let Some(p) = &self.usage_path {
-            let _ = crate::settings::write_atomic(
-                p,
-                serde_json::to_string(&usage).unwrap_or_default().as_bytes(),
-            );
-        }
+        self.usage.record(&key(path));
     }
 
+    /// The best matches for `query`; with an empty query, every repository,
+    /// most used first.
     pub fn search(&self, query: &str, limit: usize) -> Vec<RepoHit> {
         let s = self.state.lock().unwrap();
-        let now = now_secs();
+        let all = query.trim().is_empty();
         let mut scored: Vec<(i32, &LocalRepo, Vec<usize>)> = s
             .repos
             .iter()
             .filter_map(|r| {
-                let (score, hl) = match_repo(r, query)?;
-                let boost = s.usage.get(&key(&r.path)).map_or(0, |u| {
-                    let age = now.saturating_sub(u.last);
-                    u.count.min(10) as i32 * 12
-                        + if age < 86_400 {
-                            40
-                        } else if age < 7 * 86_400 {
-                            20
-                        } else {
-                            0
-                        }
-                });
-                Some((score + boost, r, hl))
+                let (score, hl) = if all {
+                    (0, vec![])
+                } else {
+                    match_repo(r, query)?
+                };
+                Some((score + self.usage.boost(&key(&r.path)), r, hl))
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.modified.cmp(&a.1.modified)));
         scored
             .into_iter()
             .take(limit)
-            .map(|(_, r, highlight)| RepoHit {
+            .map(|(score, r, highlight)| RepoHit {
                 name: r.name.clone(),
                 path: r.path.display().to_string(),
                 dir: short_dir(&r.path),
                 web_url: r.remote.as_deref().and_then(web_url),
                 highlight,
+                score,
             })
             .collect()
     }
@@ -264,7 +298,7 @@ fn match_repo(repo: &LocalRepo, query: &str) -> Option<(i32, Vec<usize>)> {
 
 /// Match `query` against `name`, ignoring case and punctuation. `loose`
 /// also accepts the query's letters in order with gaps.
-fn fuzzy(name: &str, query: &str, loose: bool) -> Option<(i32, Vec<usize>)> {
+pub(crate) fn fuzzy(name: &str, query: &str, loose: bool) -> Option<(i32, Vec<usize>)> {
     let q: Vec<char> = query
         .chars()
         .filter(|c| c.is_alphanumeric())
@@ -446,7 +480,7 @@ mod tests {
 
     #[test]
     fn ranks_exact_prefix_then_fuzzy() {
-        let idx = RepoIndex::new(None);
+        let idx = RepoIndex::new(UsageLog::new(None));
         idx.state.lock().unwrap().repos = vec![
             repo("my-edwin-fork", None),
             repo("edwin", None),
@@ -476,7 +510,7 @@ mod tests {
     fn refresh_during_a_scan_rescans_with_new_roots() {
         let tmp = std::env::temp_dir().join(format!("edwin-rescan-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(tmp.join("queued").join(".git")).unwrap();
-        let idx = RepoIndex::new(None);
+        let idx = RepoIndex::new(UsageLog::new(None));
         idx.state.lock().unwrap().scanning = true;
         idx.refresh(vec![tmp.clone()], Duration::ZERO, || {});
         idx.scan_until_current(Vec::new(), || {});
@@ -490,11 +524,31 @@ mod tests {
 
     #[test]
     fn usage_lifts_a_repo() {
-        let idx = RepoIndex::new(None);
+        let idx = RepoIndex::new(UsageLog::new(None));
         idx.state.lock().unwrap().repos = vec![repo("api-server", None), repo("api-client", None)];
         assert_eq!(idx.search("api", 2)[0].name, "api-server");
+        // Without a query: every repository, the used one first.
+        assert_eq!(idx.search(" ", 5).len(), 2);
         idx.record_open(Path::new("/r/api-client"));
-        assert_eq!(idx.search("api", 2)[0].name, "api-client");
+        let hits = idx.search("api", 2);
+        assert_eq!(hits[0].name, "api-client");
+        assert!(hits[0].score > hits[1].score && hits[1].score > 700);
+        assert_eq!(idx.search("", 1)[0].name, "api-client");
+    }
+
+    #[test]
+    fn usage_log_keeps_repos_and_skills_in_one_file() {
+        let path = std::env::temp_dir().join(format!("edwin-usage-{}.json", uuid::Uuid::new_v4()));
+        // As written before skills were logged: repositories by path.
+        std::fs::write(&path, r#"{"/r/api-client":{"count":3,"last":0}}"#).unwrap();
+        let log = UsageLog::new(Some(path.clone()));
+        assert_eq!(log.boost("/r/api-client"), 36);
+        assert_eq!(log.boost("skill:tech-terms"), 0);
+        log.record("skill:tech-terms");
+        let again = UsageLog::new(Some(path.clone()));
+        assert_eq!(again.boost("skill:tech-terms"), 12 + 40);
+        assert_eq!(again.boost("/r/api-client"), 36);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

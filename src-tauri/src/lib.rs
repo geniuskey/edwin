@@ -3,9 +3,10 @@
 
 use edwin_core::CancellationToken;
 use edwin_core::context::TokenSource;
-use edwin_core::launcher::{OpenWith, RepoHit, RepoIndex};
+use edwin_core::launcher::{OpenWith, RepoHit, RepoIndex, UsageLog};
 use edwin_core::model::{Job, JobStatus, Response};
 use edwin_core::settings::{KeyringStore, Secret, Settings};
+use edwin_core::skill::search::{Scope, SkillHit, SkillIndex};
 use edwin_core::{Context, EventSink, JobManager};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::PageLoadEvent;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -35,6 +36,7 @@ struct AppState {
     show_on_load: AtomicBool,
     hotkey: Mutex<Option<String>>,
     repos: Arc<RepoIndex>,
+    skills: SkillIndex,
 }
 
 struct TauriSink {
@@ -190,21 +192,44 @@ fn refresh_repos(app: &AppHandle, max_age: std::time::Duration) {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchResult {
+    skills: Vec<SkillHit>,
+    /// Skills that matched, before the limit.
+    skill_matches: usize,
+    /// Built-in tasks and skills there are.
+    skill_total: usize,
     repos: Vec<RepoHit>,
     /// The first scan is still running.
     indexing: bool,
+    /// The skill the rules would run for this request.
+    picked: Option<String>,
 }
 
-#[tauri::command]
+/// What the launcher lists for `query`: a few of each kind, or all of one
+/// kind for the scopes "skills" and "repos".
+#[tauri::command(async)]
 fn launcher_search(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     query: String,
+    scope: Option<Scope>,
 ) -> SearchResult {
+    let scope = scope.unwrap_or_default();
+    let query = query.trim();
     refresh_repos(&app, std::time::Duration::from_secs(300));
+    let found = state.skills.search(state.jobs.context(), query, scope);
+    let repos = match scope {
+        Scope::All if query.is_empty() => vec![],
+        Scope::All => state.repos.search(query, 5),
+        Scope::Repos => state.repos.search(query, 20),
+        Scope::Skills => vec![],
+    };
     SearchResult {
-        repos: state.repos.search(query.trim(), 8),
+        skills: found.hits,
+        skill_matches: found.matches,
+        skill_total: found.total,
+        repos,
         indexing: state.repos.indexing(),
+        picked: found.picked,
     }
 }
 
@@ -258,41 +283,56 @@ async fn launcher_open(
     Ok(opened)
 }
 
+/// Start a request. With `skill`, the skill or built-in task picked in the
+/// launcher runs it without interpretation.
 #[tauri::command]
-async fn submit_request(state: tauri::State<'_, AppState>, text: String) -> Result<String, String> {
-    if text.trim().is_empty() {
-        return Err("요청을 입력하세요".into());
-    }
-    Ok(state.jobs.submit(&text))
+async fn submit_request(
+    state: tauri::State<'_, AppState>,
+    text: String,
+    skill: Option<String>,
+) -> Result<String, String> {
+    let Some(name) = skill.filter(|s| !s.trim().is_empty()) else {
+        if text.trim().is_empty() {
+            return Err("요청을 입력하세요".into());
+        }
+        return Ok(state.jobs.submit(&text));
+    };
+    let id = state.jobs.submit_with(&text, &name)?;
+    state.skills.record(&name);
+    Ok(id)
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SkillList {
-    skills: Vec<edwin_core::skill::SkillInfo>,
+struct SkillsLoaded {
+    /// Built-in tasks and skills the launcher can search.
+    count: usize,
     /// Skills that could not be loaded.
     errors: Vec<String>,
     /// The personal skills folder.
     dir: Option<String>,
 }
 
+/// Read the skill folders again.
 #[tauri::command(async)]
-fn list_skills(state: tauri::State<'_, AppState>) -> SkillList {
+fn refresh_skills(state: tauri::State<'_, AppState>) -> SkillsLoaded {
     let ctx = state.jobs.context();
     if let Some(d) = &ctx.skills_dir {
         let _ = std::fs::create_dir_all(d);
     }
-    let (skills, errors) = ctx.skill_catalog();
-    SkillList {
-        skills: skills.iter().map(|s| s.info()).collect(),
-        errors,
+    let loaded = state.skills.reload(ctx);
+    SkillsLoaded {
+        count: loaded.count(),
+        errors: loaded.errors.clone(),
         dir: ctx.skills_dir.as_ref().map(|d| d.display().to_string()),
     }
 }
 
 #[tauri::command]
 async fn start_guide(state: tauri::State<'_, AppState>, id: String) -> Result<String, String> {
-    state.jobs.submit_guide(&id)
+    let job = state.jobs.submit_guide(&id)?;
+    state.skills.record(&id);
+    Ok(job)
 }
 
 #[tauri::command]
@@ -372,7 +412,11 @@ fn is_allowed_browser(pref: &str) -> bool {
     std::path::Path::new(pref)
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| ["msedge.exe", "chrome.exe"].iter().any(|x| n.eq_ignore_ascii_case(x)))
+        .is_some_and(|n| {
+            ["msedge.exe", "chrome.exe"]
+                .iter()
+                .any(|x| n.eq_ignore_ascii_case(x))
+        })
 }
 
 /// Saves the settings even when the hotkey cannot be registered; that failure
@@ -405,6 +449,8 @@ fn save_settings(
         .context()
         .save_settings(settings)
         .map_err(|e| format!("설정을 저장할 수 없습니다: {e}"))?;
+    // Skill folders or the disabled list may have changed.
+    state.skills.invalidate();
     if roots_changed {
         refresh_repos(&app, std::time::Duration::ZERO);
     }
@@ -554,6 +600,39 @@ fn hide_window(app: AppHandle) {
     hide_launcher(&app);
 }
 
+/// Make the launcher as tall as its content, within the screen below it.
+#[tauri::command]
+fn fit_window(app: AppHandle, height: f64) -> Result<(), String> {
+    let w = app
+        .get_webview_window("main")
+        .ok_or("창을 찾을 수 없습니다")?;
+    let scale = w.scale_factor().map_err(|e| e.to_string())?;
+    let size = w.inner_size().map_err(|e| e.to_string())?;
+    let mut max = f64::INFINITY;
+    if let Ok(pos) = w.outer_position()
+        && let Ok(Some(m)) = w.current_monitor()
+    {
+        let area = m.work_area();
+        let bottom = area.position.y + area.size.height as i32;
+        max = (bottom - pos.y) as f64 / scale;
+    }
+    let height = fit_height(height, max);
+    w.set_size(LogicalSize::new(size.width as f64 / scale, height))
+        .map_err(|e| e.to_string())
+}
+
+/// The smallest launcher still shows the input bar.
+const MIN_HEIGHT: f64 = 96.0;
+
+fn fit_height(wanted: f64, max: f64) -> f64 {
+    let wanted = if wanted.is_finite() {
+        wanted
+    } else {
+        MIN_HEIGHT
+    };
+    wanted.min(max).max(MIN_HEIGHT).round()
+}
+
 #[tauri::command]
 fn set_pinned(state: tauri::State<'_, AppState>, pinned: bool) {
     state.pinned.store(pinned, Ordering::SeqCst);
@@ -601,7 +680,9 @@ fn open_path(
     let target = std::fs::canonicalize(&path).map_err(|_| "파일을 찾을 수 없습니다".to_string())?;
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
     let is_log = canon(&ctx.log_dir).is_some_and(|d| target.starts_with(&d))
-        && target.extension().is_some_and(|e| e.eq_ignore_ascii_case("log"));
+        && target
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("log"));
     let is_skills = ctx
         .skills_dir
         .as_deref()
@@ -722,13 +803,15 @@ pub fn run() {
                     app: handle.clone(),
                 }),
             );
+            let usage = UsageLog::new(Some(config_dir.join("launcher-usage.json")));
             app.manage(AppState {
                 jobs,
                 pinned: AtomicBool::new(false),
                 focused_since_show: AtomicBool::new(false),
                 show_on_load: AtomicBool::new(!std::env::args().any(|a| a == AUTOSTART_ARG)),
                 hotkey: Mutex::new(None),
-                repos: RepoIndex::new(Some(config_dir.join("launcher-usage.json"))),
+                repos: RepoIndex::new(usage.clone()),
+                skills: SkillIndex::new(usage),
             });
             refresh_repos(&handle, std::time::Duration::ZERO);
 
@@ -789,7 +872,7 @@ pub fn run() {
             submit_request,
             launcher_search,
             launcher_open,
-            list_skills,
+            refresh_skills,
             start_guide,
             list_jobs,
             respond,
@@ -806,6 +889,7 @@ pub fn run() {
             open_browser,
             warm_browser,
             hide_window,
+            fit_window,
             set_pinned,
             set_autostart,
             pick_folder,
@@ -815,4 +899,20 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Edwin을 시작할 수 없습니다");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_height_stays_on_screen() {
+        assert_eq!(fit_height(420.4, 900.0), 420.0);
+        assert_eq!(fit_height(2000.0, 900.0), 900.0);
+        assert_eq!(fit_height(10.0, 900.0), MIN_HEIGHT);
+        // A launcher dragged to the bottom edge still shows its input.
+        assert_eq!(fit_height(420.0, 30.0), MIN_HEIGHT);
+        assert_eq!(fit_height(f64::NAN, 900.0), MIN_HEIGHT);
+        assert_eq!(fit_height(420.0, f64::INFINITY), 420.0);
+    }
 }

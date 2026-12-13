@@ -4,6 +4,7 @@ description: 새 저장소(repository)를 만들고 README로 첫 화면을 꾸�
 edwin:
   title: GitHub 저장소 만들기
   kind: guide
+  category: GitHub
   match:
     - "저장소|레포([^트]|$)|리포([^트]|$)|(^|[^a-z])repos?([^a-z]|$)|(^|[^a-z])repositor"
     - "만들|만드|생성|새로|(^|[^a-z])create|(^|[^a-z])new([^a-z]|$)"

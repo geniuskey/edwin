@@ -1,5 +1,5 @@
 // Edwin launcher UI. Talks to the Rust side through Tauri commands and the
-// "job-updated" event; all state lives in the backend, this file only renders.
+// "job-updated" event; jobs live in the backend, this file only renders them.
 "use strict";
 
 const { invoke } = window.__TAURI__.core;
@@ -9,6 +9,9 @@ const $ = (sel) => document.querySelector(sel);
 const jobsEl = $("#jobs");
 const input = $("#request");
 const resultsEl = $("#results");
+const listEl = $("#results-list");
+const detailEl = $("#detail");
+const chipEl = $("#scope-chip");
 
 const state = {
   jobs: new Map(), // id -> job
@@ -20,6 +23,9 @@ const state = {
   openOutputs: new Set(), // `${jobId}/${stepId}`
   history: JSON.parse(localStorage.getItem("history") || "[]"),
   historyPos: -1,
+  skill: null, // the skill or built-in task the box is scoped to
+  skillsDir: null,
+  skillErrors: [],
 };
 
 // ---- helpers --------------------------------------------------------------
@@ -39,6 +45,7 @@ const STATUS = {
 };
 const STEP_ICON = { pending: "○", running: "●", done: "✓", failed: "✕", skipped: "–", cancelled: "■" };
 const STEP_KIND = { read: "조회", change: "변경", build: "빌드" };
+const INTERPRETED_BY = { llm: "LLM", rules: "내장 규칙", user: "직접 선택" };
 const TOOL_STATE = { ok: "충족", missing: "없음", outdated: "버전 부족", unknown: "확인 불가" };
 
 const fmtTime = (iso) =>
@@ -65,7 +72,7 @@ function toast(msg, kind = "failure", ms = 6000) {
 // ---- rendering ------------------------------------------------------------
 
 function renderAll() {
-  $("#examples").hidden = state.order.length > 0 || !$("#settings").hidden || !resultsEl.hidden;
+  syncView();
   const existing = new Map([...jobsEl.querySelectorAll(".job")].map((el) => [el.dataset.id, el]));
   for (const [id, el] of existing) if (!state.jobs.has(id)) el.remove();
   let prev = null;
@@ -82,6 +89,12 @@ function renderAll() {
     }
     prev = el;
   }
+}
+
+/// Open one job; the one that was open closes.
+function expand(id) {
+  state.expanded = id;
+  for (const el of jobsEl.querySelectorAll(".job")) renderJob(el, state.jobs.get(el.dataset.id));
 }
 
 function renderJobById(id) {
@@ -151,7 +164,7 @@ function jobBody(job) {
     <dl class="meta">
       <dt>할 일</dt><dd>${esc(job.task)}</dd>
       <dt>실행 대상</dt><dd>${esc(job.target || "확인 중")}</dd>
-      <dt>해석</dt><dd>${job.interpretedBy === "llm" ? "LLM" : "내장 규칙"}</dd>
+      <dt>해석</dt><dd>${INTERPRETED_BY[job.interpretedBy] || "내장 규칙"}</dd>
     </dl>
     ${job.prompt ? promptCard(job) : ""}
     ${outcomeCard(job)}
@@ -421,22 +434,24 @@ function resultSection(job) {
 // ---- actions --------------------------------------------------------------
 
 let submitting = false;
-async function submit() {
-  const text = input.value.trim();
+/// Start a job. With `skill` the request goes to that skill without being interpreted.
+async function submit(text = input.value.trim(), skill = null, remember = !skill) {
   if (!text || submitting) return;
   submitting = true;
   let id;
   try {
-    id = await call("submit_request", { text });
+    id = await call("submit_request", { text, skill });
   } finally {
     submitting = false;
   }
-  state.history = [text, ...state.history.filter((h) => h !== text)].slice(0, 30);
-  localStorage.setItem("history", JSON.stringify(state.history));
+  if (remember) {
+    state.history = [text, ...state.history.filter((h) => h !== text)].slice(0, 30);
+    localStorage.setItem("history", JSON.stringify(state.history));
+  }
   state.historyPos = -1;
-  state.expanded = id;
+  expand(id);
+  exitSkill();
   input.value = "";
-  clearResults();
   showJobs();
 }
 
@@ -574,87 +589,166 @@ function toastOk(msg) {
   toast(msg, "success", 3000);
 }
 
-let warmedAt = 0;
-input.addEventListener("input", () => {
-  state.historyPos = -1;
-  search();
-  // A sentence may be a web task: start the browser early.
-  if (!/\S\s+\S/.test(input.value) || Date.now() - warmedAt < 60000) return;
-  warmedAt = Date.now();
-  invoke("warm_browser").catch(() => {});
-});
+// ---- launcher ---------------------------------------------------------------
+// One ranked list for skills, repositories, commands and recent requests.
+// "/" lists skills, "@" repositories, ">" commands. Picking an agent skill or
+// a built-in task scopes the box to it (state.skill): the request then goes
+// straight to it.
 
-input.addEventListener("keydown", (e) => {
-  if (e.isComposing) return;
-  if (!resultsEl.hidden && state.historyPos < 0 && resultKey(e)) return;
-  if (e.key === "Enter") {
-    e.preventDefault();
-    submit();
-  } else if (e.key === "ArrowUp" && (!input.value.trim() || state.historyPos >= 0)) {
-    if (state.historyPos + 1 < state.history.length) {
-      state.historyPos++;
-      input.value = state.history[state.historyPos];
-      e.preventDefault();
-    }
-  } else if (e.key === "ArrowDown" && state.historyPos >= 0) {
-    state.historyPos--;
-    input.value = state.historyPos >= 0 ? state.history[state.historyPos] : "";
-    e.preventDefault();
-  }
-});
-
-// ---- instant results --------------------------------------------------------
-
-const res = { query: "", items: [], sel: 0, seq: 0, indexing: false, note: "" };
+const PLACEHOLDER = "할 일을 맡기거나 스킬·저장소를 찾으세요";
+const SCOPES = { "/": "skills", "@": "repos", ">": "commands" };
+const NO_MATCH = { skills: "맞는 스킬이 없습니다.", repos: "맞는 저장소가 없습니다.", commands: "맞는 명령이 없습니다." };
+const SKILL_SOURCE = { builtIn: "", team: "팀", user: "개인" };
+const ICON = { ask: "✦", run: "✦", guide: "▶", agent: "◆", task: "◇", repo: "⎇", command: "›", history: "↺", example: "✎", more: "…" };
 const REPO_ACTIONS = [
-  { with: "editor", label: "편집기에서 열기", key: "Enter" },
+  { with: "primary", label: "편집기에서 열기", key: "Enter" },
   { with: "terminal", label: "터미널", key: "Ctrl+Enter" },
   { with: "folder", label: "탐색기", key: "Shift+Enter" },
   { with: "web", label: "웹에서 보기", key: "Ctrl+G", web: true },
   { with: "copy", label: "경로 복사", key: "Ctrl+Shift+C" },
   { with: "setup", label: "빌드 준비", key: "Ctrl+B" },
 ];
+const COMMANDS = [
+  { title: "설정 열기", sub: "단축키, LLM API, GitHub 계정, 브라우저, 스킬 폴더", words: "settings 단축키 llm api 키 토큰 github 계정 모델", run: () => showSettings() },
+  { title: "Edwin 브라우저 열기", sub: "웹 작업에 쓰는 브라우저 창을 열어 사이트에 미리 로그인합니다", words: "browser 로그인 login 웹", run: () => openBrowser() },
+  { title: "스킬 폴더 열기", sub: "SKILL.md가 든 폴더를 넣으면 스킬이 추가됩니다", words: "skill folder 추가 개인", run: () => state.skillsDir && call("open_path", { path: state.skillsDir }) },
+  { title: "끝난 작업 지우기", sub: "완료·실패·취소된 작업을 목록에서 지웁니다", words: "clear 정리 삭제", run: () => call("clear_finished") },
+  { title: "Edwin 종료", sub: "트레이에서도 내리고 완전히 끕니다", words: "quit exit 끝내기 닫기", run: () => invoke("quit") },
+];
+
+const res = { key: null, scope: "all", query: "", items: [], sel: -1, seq: 0, indexing: false, note: "", skillTotal: 0 };
+
+function parseInput() {
+  const raw = input.value.trimStart();
+  if (state.skill) return { scope: "skill", query: raw.trim() };
+  const scope = SCOPES[raw[0]];
+  return scope ? { scope, query: raw.slice(1).trim() } : { scope: "all", query: raw.trim() };
+}
+const keyOf = (p) => `${p.scope}\n${state.skill?.name ?? ""}\n${p.query}`;
+
+/// Mark the first item of a section with its heading.
+function headed(head, items) {
+  if (items.length) items[0] = { ...items[0], head };
+  return items;
+}
+
+function matchCommands(query) {
+  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const q = tokens.join(" ");
+  return COMMANDS.map((c) => {
+    const title = c.title.toLowerCase();
+    if (!tokens.every((t) => `${title} ${c.words}`.includes(t))) return null;
+    return { type: "command", ...c, score: !q ? 0 : title.startsWith(q) ? 800 : title.includes(q) ? 600 : 400 };
+  })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score);
+}
+
+function homeItems(r) {
+  return [
+    ...headed("최근 요청", state.history.slice(0, 3).map((text) => ({ type: "history", text }))),
+    ...headed("추천 스킬", r.skills.map((s) => ({ type: "skill", ...s }))),
+    { type: "more", title: "모든 스킬 보기", sub: `${r.skillTotal}개 · 이름, 설명, 예시로 찾을 수 있습니다`, fill: "/", key: "/" },
+  ];
+}
+
+function mixedItems(query, r) {
+  const skills = r.skills.map((s) => ({ type: "skill", ...s }));
+  const picked = skills.find((s) => s.name === r.picked);
+  const rest = skills.filter((s) => s !== picked);
+  if (r.skillMatches > r.skills.length) {
+    rest.push({ type: "more", title: `스킬 ${r.skillMatches - r.skills.length}개 더 보기`, sub: "맞는 스킬을 모두 봅니다", fill: `/${query}` });
+  }
+  const repos = r.repos.map((x) => ({ type: "repo", ...x }));
+  const commands = matchCommands(query).slice(0, 3);
+  const q = query.toLowerCase();
+  const recent = state.history
+    .filter((h) => h !== query && h.toLowerCase().includes(q))
+    .slice(0, 3)
+    .map((text) => ({ type: "history", text }));
+  const found = [
+    ["스킬", rest],
+    ["저장소", repos],
+    ["명령", commands],
+    ["최근 요청", recent],
+  ]
+    .filter(([, items]) => items.length)
+    .sort((a, b) => (b[1][0].score ?? 0) - (a[1][0].score ?? 0))
+    .flatMap(([head, items]) => headed(head, items));
+  // The rules send this text to `picked` anyway: say so, and run exactly that.
+  if (picked) return [{ ...picked, picked: true, head: "이 스킬이 실행합니다" }, ...found];
+  const ask = { type: "ask", text: query };
+  // A sentence is a request; a single word is more likely a name.
+  return /\s/.test(query) || !found.length ? [ask, ...found] : [...found, { ...ask, head: "요청" }];
+}
+
+function browseItems(query, r) {
+  const items = r.skills.map((s) => ({ type: "skill", ...s }));
+  if (query) return headed(`스킬 ${r.skillMatches}개`, items);
+  const count = {};
+  for (const s of items) count[s.category] = (count[s.category] || 0) + 1;
+  return items.map((s, i) => (i && items[i - 1].category === s.category ? s : { ...s, head: `${s.category || "기타"} · ${count[s.category]}` }));
+}
+
+function scopedItems(query) {
+  if (query) return [{ type: "run", text: query }];
+  return headed("예시", state.skill.examples.map((text) => ({ type: "example", text })));
+}
 
 async function search() {
-  const query = input.value.trim();
+  const p = parseInput();
   const seq = ++res.seq;
-  if (!query) return clearResults();
-  let r = { repos: [], indexing: false };
-  try {
-    r = await invoke("launcher_search", { query });
-  } catch {}
-  if (seq !== res.seq) return;
-  const ask = { type: "ask", text: query };
-  const repos = r.repos.map((x) => ({ type: "repo", ...x }));
-  // A sentence is a request; a single word is more likely a name.
-  res.items = /\s/.test(query) || !repos.length ? [ask, ...repos] : [...repos, ask];
-  if (res.query !== query) {
-    res.sel = 0;
+  // Switch between jobs and results at once; the rows follow.
+  res.scope = p.scope;
+  res.query = p.query;
+  syncView();
+  let items;
+  if (p.scope === "skill") items = scopedItems(p.query);
+  else if (p.scope === "commands") items = headed("명령", matchCommands(p.query));
+  else {
+    let r = { skills: [], skillMatches: 0, skillTotal: res.skillTotal, repos: [], indexing: false, picked: null };
+    try {
+      r = await invoke("launcher_search", p);
+    } catch {}
+    if (seq !== res.seq) return;
+    res.skillTotal = r.skillTotal;
+    res.indexing = r.indexing && p.scope !== "skills" && !!p.query;
+    if (p.scope === "skills") items = browseItems(p.query, r);
+    else if (p.scope === "repos") items = headed("저장소", r.repos.map((x) => ({ type: "repo", ...x })));
+    else items = p.query ? mixedItems(p.query, r) : homeItems(r);
+  }
+  const key = keyOf(p);
+  if (res.key !== key) {
+    // Nothing is preselected on the home list or among a skill's examples.
+    const open = p.scope === "skill" ? !!p.query : p.scope !== "all" || !!p.query;
+    res.sel = open && items.length ? 0 : -1;
     res.note = "";
   }
-  res.query = query;
-  res.indexing = r.indexing;
+  res.sel = Math.min(res.sel, items.length - 1);
+  Object.assign(res, { key, items });
   showResults();
 }
 
-function clearResults() {
-  res.seq++;
-  Object.assign(res, { query: "", items: [], sel: 0, note: "" });
-  showResults();
+function currentView() {
+  if (!$("#settings").hidden) return "settings";
+  return state.skill || res.scope !== "all" || res.query || !state.order.length ? "results" : "jobs";
 }
 
-function showResults() {
-  const settingsOpen = !$("#settings").hidden;
-  const on = !!res.query && !settingsOpen;
-  resultsEl.hidden = !on;
-  jobsEl.hidden = on || settingsOpen;
-  renderAll();
-  if (!on) return;
-  resultsEl.innerHTML =
-    res.items.map((it, i) => resultItem(it, i, i === res.sel)).join("") +
-    (res.note ? `<p class="hint error">${esc(res.note)}</p>` : "") +
-    (res.indexing ? `<p class="hint">저장소를 찾는 중입니다…</p>` : "");
-  resultsEl.querySelector(".result.selected")?.scrollIntoView({ block: "nearest" });
+function syncView() {
+  const view = currentView();
+  resultsEl.hidden = view !== "results";
+  jobsEl.hidden = view !== "jobs";
+  const scopes = [["/", "스킬"], ["@", "저장소"], [">", "명령"]];
+  const keys =
+    view === "settings"
+      ? [["Esc", "설정 닫기"]]
+      : view === "jobs"
+        ? [...scopes, ["↑", "이전 요청"], ["Esc", "닫기 (작업은 계속됨)"]]
+        : state.skill
+          ? [["Enter", "실행"], ["Tab", "예시 넣기"], ["Backspace", "스킬 해제"]]
+          : [["↑↓", "이동"], ["Enter", "실행"], ["Tab", "채우기"], ...scopes];
+  $("#footer-keys").innerHTML = keys.map(([k, label]) => `<span><kbd>${esc(k)}</kbd> ${label}</span>`).join("");
+  $("#clear-finished").hidden = view !== "jobs" || ![...state.jobs.values()].some((j) => !isActive(j));
 }
 
 function marked(name, idx) {
@@ -664,184 +758,371 @@ function marked(name, idx) {
     .join("");
 }
 
-function resultItem(it, i, selected) {
-  const cls = `result${selected ? " selected" : ""}`;
-  if (it.type === "ask") {
-    return `
-      <div class="${cls}" role="option" data-i="${i}" aria-selected="${selected}">
-        <span class="r-icon">✦</span>
-        <span class="r-text"><strong>Edwin에게 맡기기</strong><span class="r-sub">${esc(it.text)}</span></span>
-        ${selected ? `<span class="r-keys"><kbd>Enter</kbd></span>` : ""}
-      </div>`;
+function rowView(it) {
+  switch (it.type) {
+    case "ask":
+      return { icon: ICON.ask, title: "Edwin에게 맡기기", sub: esc(it.text) };
+    case "run":
+      return { icon: ICON.run, title: `‘${esc(state.skill.title)}’에 요청`, sub: esc(it.text) };
+    case "skill":
+      return {
+        icon: ICON[it.kind],
+        title: marked(it.title, it.highlight),
+        sub: esc(it.description),
+        tag: it.kind === "guide" ? "가이드" : it.kind === "task" ? "기본" : "",
+      };
+    case "repo":
+      return { icon: ICON.repo, title: marked(it.name, it.highlight), sub: esc(it.dir) };
+    case "command":
+    case "more":
+      return { icon: ICON[it.type], title: esc(it.title), sub: esc(it.sub), tag: it.key ? `<kbd>${esc(it.key)}</kbd>` : "" };
+    default:
+      return { icon: ICON[it.type], title: esc(it.text) };
   }
-  const acts = REPO_ACTIONS.filter((a) => !a.web || it.webUrl);
+}
+
+function rowHtml(it, i) {
+  const v = rowView(it);
+  const selected = i === res.sel;
   return `
-    <div class="${cls}" role="option" data-i="${i}" aria-selected="${selected}">
-      <span class="r-icon">⎇</span>
-      <span class="r-text"><strong>${marked(it.name, it.highlight)}</strong><span class="r-sub">${esc(it.dir)}</span></span>
-      ${selected ? "" : `<span class="r-keys">저장소</span>`}
-      ${
-        selected
-          ? `<div class="r-acts">${acts
-              .map((a) => `<button class="r-act" data-with="${a.with}">${a.label} <kbd>${a.key}</kbd></button>`)
-              .join("")}</div>`
-          : ""
-      }
+    ${it.head ? `<div class="r-head" role="presentation">${esc(it.head)}</div>` : ""}
+    <div class="result${selected ? " selected" : ""}" role="option" id="result-${i}" data-i="${i}" aria-selected="${selected}">
+      <span class="r-icon">${v.icon}</span>
+      <span class="r-text"><strong>${v.title}</strong>${v.sub ? `<span class="r-sub">${v.sub}</span>` : ""}</span>
+      ${v.tag ? `<span class="r-keys">${v.tag}</span>` : ""}
     </div>`;
+}
+
+function showResults() {
+  renderAll();
+  const errors = state.skillErrors;
+  const showErrors = errors.length && (res.scope === "skills" || (res.scope === "all" && !res.query));
+  resultsEl.classList.toggle("split", !!state.skill || res.scope !== "all" || !!res.query);
+  const top = listEl.scrollTop;
+  listEl.innerHTML =
+    res.items.map(rowHtml).join("") +
+    (!res.items.length && NO_MATCH[res.scope] ? `<p class="hint">${NO_MATCH[res.scope]}</p>` : "") +
+    (res.note ? `<p class="hint error">${esc(res.note)}</p>` : "") +
+    (res.indexing ? `<p class="hint">저장소를 찾는 중입니다…</p>` : "") +
+    (showErrors
+      ? `<details class="hint"><summary>확인이 필요한 스킬 ${errors.length}건</summary>${errors.map((e) => `<p>${esc(e)}</p>`).join("")}</details>`
+      : "");
+  listEl.scrollTop = top;
+  select(res.sel);
+}
+
+function select(i) {
+  const old = listEl.querySelector(".result.selected");
+  old?.classList.remove("selected");
+  old?.setAttribute("aria-selected", "false");
+  res.sel = i;
+  const el = listEl.querySelector(`.result[data-i="${i}"]`);
+  el?.classList.add("selected");
+  el?.setAttribute("aria-selected", "true");
+  if (i <= 0) listEl.scrollTop = 0;
+  else el?.scrollIntoView({ block: "nearest" });
+  input.setAttribute("aria-activedescendant", el ? el.id : "");
+  renderDetail();
+}
+
+// ---- detail pane: what the selected row is and what its keys do
+
+const kbd = (k) => `<kbd>${k}</kbd>`;
+const primaryButton = (label) => `<div class="d-actions"><button class="btn primary" data-do="primary">${label} ${kbd("Enter")}</button></div>`;
+
+function skillDetail(s, mode) {
+  const kind = s.kind === "guide" ? `가이드${s.steps ? ` · ${s.steps}단계` : ""}` : s.kind === "task" ? "기본 기능" : "스킬";
+  const tags = [kind, s.kind !== "task" && s.category, s.site, SKILL_SOURCE[s.source], s.version && `v${s.version}`].filter(Boolean);
+  const how =
+    mode === "scoped"
+      ? "요청을 입력하고 Enter를 누르면 해석을 거치지 않고 바로 실행합니다."
+      : mode === "picked"
+        ? "입력한 요청이 이 스킬의 규칙에 맞습니다."
+        : s.kind === "guide"
+          ? "실제 사이트 위에서 한 단계씩 안내합니다. Edwin이 대신 누르거나 입력하지 않습니다."
+          : "";
+  const label = mode === "picked" ? "이 스킬로 실행" : s.kind === "guide" ? "가이드 시작" : s.kind === "task" ? "이 기능에 요청" : "이 스킬에 요청";
+  // A guide runs without a request: its examples only show how to ask for it.
+  const examples = s.examples
+    .map((e) => (s.kind === "guide" ? `<li>${esc(e)}</li>` : `<li><button class="d-example" data-example="${esc(e)}">${esc(e)}</button></li>`))
+    .join("");
+  return `
+    <h3>${esc(s.title)}</h3>
+    <div class="d-tags">${tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>
+    <p class="d-desc">${esc(s.description)}</p>
+    ${how ? `<p class="hint">${how}</p>` : ""}
+    ${examples && mode !== "scoped" ? `<h5>이렇게 요청해 보세요</h5><ul class="d-examples">${examples}</ul>` : ""}
+    ${s.owner ? `<p class="hint">문의: ${esc(s.owner)}</p>` : ""}
+    ${mode === "scoped" ? "" : primaryButton(label)}`;
+}
+
+function itemDetail(it) {
+  switch (it.type) {
+    case "skill":
+      return skillDetail(it, it.picked ? "picked" : "");
+    case "ask":
+      return `
+        <h3>Edwin에게 맡기기</h3>
+        <p class="d-desc d-quote">${esc(it.text)}</p>
+        <p class="hint">요청을 해석해 맞는 스킬이나 기본 기능을 골라 실행합니다. 조회는 바로 실행하고, 설치·제출처럼 결과가 남는 일은 실행 전에 확인을 받습니다.</p>
+        ${primaryButton("실행")}`;
+    case "repo":
+      return `
+        <h3>${esc(it.name)}</h3>
+        <p class="d-desc d-path">${esc(it.path)}</p>
+        ${it.webUrl ? `<p class="hint d-path">${esc(it.webUrl)}</p>` : ""}
+        <div class="d-actions column">${REPO_ACTIONS.filter((a) => !a.web || it.webUrl)
+          .map((a) => `<button class="r-act" data-do="${a.with}"><span>${a.label}</span>${kbd(a.key)}</button>`)
+          .join("")}</div>`;
+    case "history":
+      return `
+        <h3>최근 요청</h3>
+        <p class="d-desc d-quote">${esc(it.text)}</p>
+        <div class="d-actions">
+          <button class="btn primary" data-do="primary">다시 실행 ${kbd("Enter")}</button>
+          <button class="btn" data-do="fill">입력창에 넣기 ${kbd("Tab")}</button>
+        </div>`;
+    default:
+      return `<h3>${esc(it.title)}</h3><p class="d-desc">${esc(it.sub)}</p>${primaryButton(it.type === "more" ? "보기" : "실행")}`;
+  }
+}
+
+function renderDetail() {
+  const split = resultsEl.classList.contains("split");
+  detailEl.hidden = !split;
+  if (!split) return;
+  const it = res.items[res.sel];
+  detailEl.innerHTML = state.skill
+    ? skillDetail(state.skill, "scoped")
+    : it
+      ? itemDetail(it)
+      : `<p class="hint">${kbd("/")} 스킬 · ${kbd("@")} 저장소 · ${kbd("&gt;")} 명령으로 범위를 좁힐 수 있습니다.</p>`;
+  detailEl.scrollTop = 0;
+}
+
+// ---- keys and actions
+
+function fillInput(text) {
+  state.historyPos = -1;
+  input.value = text;
+  input.focus();
+  return search();
+}
+
+function enterSkill(skill, text = "") {
+  state.skill = skill;
+  chipEl.textContent = skill.title;
+  chipEl.hidden = false;
+  input.placeholder = skill.examples[0] || "요청을 입력하세요";
+  return fillInput(text);
+}
+
+function exitSkill() {
+  state.skill = null;
+  chipEl.hidden = true;
+  input.placeholder = PLACEHOLDER;
+}
+
+function resetInput() {
+  exitSkill();
+  return fillInput("");
 }
 
 /// Handle a key for the result list; true when it was used.
 function resultKey(e) {
   const n = res.items.length;
-  if (!n) return false;
   const k = e.key.toLowerCase();
-  let how = null;
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    const down = e.key === "ArrowDown";
+    // Above the first row of a list with nothing preselected is the box itself.
+    const loose = res.scope === "all" ? !res.query : res.scope === "skill" && !res.query;
+    if (!n || (!down && res.sel < 0)) return false;
     e.preventDefault();
-    res.sel = (res.sel + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
-    showResults();
+    if (down) select(res.sel + 1 < n ? res.sel + 1 : 0);
+    else select(res.sel > 0 ? res.sel - 1 : loose ? -1 : n - 1);
     return true;
   }
-  if (e.key === "Enter") how = e.ctrlKey ? "terminal" : e.shiftKey ? "folder" : "editor";
-  else if (e.ctrlKey && e.shiftKey && k === "c") how = "copy";
-  else if (e.ctrlKey && !e.shiftKey && k === "g") how = "web";
-  else if (e.ctrlKey && !e.shiftKey && k === "b") how = "setup";
+  const repo = res.items[res.sel]?.type === "repo";
+  let how = null;
+  if (e.key === "Enter") how = repo && e.ctrlKey ? "terminal" : repo && e.shiftKey ? "folder" : "primary";
+  else if (e.key === "Tab" && !e.shiftKey) how = "fill";
+  else if (repo && e.ctrlKey && e.shiftKey && k === "c") how = "copy";
+  else if (repo && e.ctrlKey && !e.shiftKey && k === "g") how = "web";
+  else if (repo && e.ctrlKey && !e.shiftKey && k === "b") how = "setup";
   if (!how) return false;
   e.preventDefault();
   activate(how);
   return true;
 }
 
-async function activate(how, index = res.sel) {
+async function activate(how = "primary", index = res.sel) {
   // Results may lag behind fast typing: act on what is in the box.
-  if (res.query !== input.value.trim()) {
+  if (res.key !== keyOf(parseInput())) {
     await search();
     index = res.sel;
   }
   const it = res.items[index];
   if (!it) return;
-  if (it.type === "ask") return how === "editor" ? submit() : undefined;
+  const fill = how === "fill";
+  switch (it.type) {
+    case "ask":
+      return fill ? undefined : submit(it.text);
+    case "run":
+      return fill ? undefined : submit(it.text, state.skill.name);
+    case "history":
+      return fill ? fillInput(it.text) : submit(it.text);
+    case "example":
+      return fillInput(it.text);
+    case "more":
+      return fillInput(it.fill);
+    case "command":
+      if (fill) return;
+      await resetInput();
+      return it.run();
+    case "skill":
+      if (it.picked && !fill) return submit(res.query, it.name, true);
+      if (it.kind === "guide") return fill ? undefined : startGuide(it.name);
+      // Keep a sentence typed before the skill was chosen as its request.
+      return enterSkill(it, it.picked || (res.scope === "all" && /\s/.test(res.query)) ? res.query : "");
+    case "repo":
+      return fill ? undefined : openRepo(it, how);
+  }
+}
+
+async function openRepo(it, how) {
   res.note = "";
   if (how === "copy") {
     try {
       await navigator.clipboard.writeText(it.path);
-      flash("경로를 복사했습니다");
+      toastOk("경로를 복사했습니다");
     } catch (e) {
       res.note = `복사하지 못했습니다: ${e}`;
       showResults();
     }
     return;
   }
-  if (how === "setup") {
-    input.value = `이 PC에서 ${it.name}를 빌드할 수 있게 준비해줘.`;
-    return submit();
-  }
+  if (how === "setup") return submit(`이 PC에서 ${it.name}를 빌드할 수 있게 준비해줘.`);
   if (how === "web" && !it.webUrl) return;
   try {
-    await invoke("launcher_open", { path: it.path, with: how });
-    input.value = "";
-    clearResults();
+    await invoke("launcher_open", { path: it.path, with: how === "primary" ? "editor" : how });
+    resetInput();
   } catch (e) {
     res.note = String(e);
     showResults();
   }
 }
 
-function flash(msg) {
-  const el = document.createElement("p");
-  el.className = "hint";
-  el.textContent = msg;
-  resultsEl.append(el);
-  setTimeout(() => el.remove(), 2000);
-}
+let warmedAt = 0;
+input.addEventListener("input", () => {
+  state.historyPos = -1;
+  search();
+  // A sentence may be a web task: start the browser early.
+  const scope = parseInput().scope;
+  if ((scope !== "all" && scope !== "skill") || !/\S\s+\S/.test(input.value) || Date.now() - warmedAt < 60000) return;
+  warmedAt = Date.now();
+  invoke("warm_browser").catch(() => {});
+});
 
-resultsEl.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus in the box
-resultsEl.addEventListener("click", (e) => {
+input.addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
+  if (e.key === "Backspace" && state.skill && !input.value) {
+    e.preventDefault();
+    resetInput();
+    return;
+  }
+  // While stepping through earlier requests the arrows and Enter belong to the box.
+  const recalling = state.historyPos >= 0;
+  if (!resultsEl.hidden && !recalling && resultKey(e)) return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    submit();
+  } else if (e.key === "ArrowUp" && !state.skill && (!input.value.trim() || recalling)) {
+    if (state.historyPos + 1 < state.history.length) {
+      state.historyPos++;
+      input.value = state.history[state.historyPos];
+      e.preventDefault();
+    }
+  } else if (e.key === "ArrowDown" && recalling) {
+    state.historyPos--;
+    input.value = state.historyPos >= 0 ? state.history[state.historyPos] : "";
+    e.preventDefault();
+  }
+});
+
+// Keep focus in the box: a click selects a row, a second click runs it.
+resultsEl.addEventListener("mousedown", (e) => e.target.closest("summary") || e.preventDefault());
+listEl.addEventListener("click", (e) => {
   const row = e.target.closest(".result");
   if (!row) return;
   const i = Number(row.dataset.i);
-  const act = e.target.closest("[data-with]");
-  if (act) return activate(act.dataset.with, i);
-  res.sel = i;
-  activate("editor", i);
+  if (i === res.sel || !resultsEl.classList.contains("split")) return activate("primary", i);
+  select(i);
 });
-$("#submit").addEventListener("click", submit);
+detailEl.addEventListener("click", (e) => {
+  const example = e.target.closest("[data-example]");
+  if (example) {
+    const it = state.skill || res.items[res.sel];
+    return state.skill ? fillInput(example.dataset.example) : enterSkill(it, example.dataset.example);
+  }
+  const act = e.target.closest("[data-do]");
+  if (act) activate(act.dataset.do);
+});
+chipEl.addEventListener("click", resetInput);
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !e.isComposing) {
-    if (!$("#settings").hidden) showJobs();
-    else invoke("hide_window");
-  }
-});
-
-$("#examples").addEventListener("click", (e) => {
-  const c = e.target.closest("[data-example]");
-  if (c) {
-    input.value = c.dataset.example;
-    input.focus();
-  }
+  if (e.key !== "Escape" || e.isComposing) return;
+  if (!$("#settings").hidden) showJobs();
+  else if (state.skill) resetInput();
+  else invoke("hide_window");
 });
 
 $("#clear-finished").addEventListener("click", async () => {
   await call("clear_finished");
 });
 
-// ---- skills ---------------------------------------------------------------
-
 async function startGuide(id) {
   const jobId = await call("start_guide", { id });
-  state.expanded = jobId;
+  expand(jobId);
+  exitSkill();
+  input.value = "";
   showJobs();
 }
 
-const SKILL_SOURCE = { builtIn: "", team: "팀", user: "개인" };
-
-async function loadSkills() {
-  const v = await invoke("list_skills");
-  state.skillsDir = v.dir;
-  $("#quests").innerHTML = v.skills
-    .map((s, i) => {
-      const meta = [s.site, s.kind === "guide" ? `${s.steps}단계` : "스킬", SKILL_SOURCE[s.source], s.version && `v${s.version}`]
-        .filter(Boolean)
-        .map(esc)
-        .join("<br>");
-      const data = s.kind === "guide" ? `data-guide="${esc(s.name)}"` : `data-skill-example="${esc(s.example || s.title)}"`;
-      return `
-      <button class="quest" ${data} title="${esc(s.owner ? `문의: ${s.owner}` : s.name)}">
-        <span class="quest-no">${i + 1}</span>
-        <span class="quest-text"><strong>${esc(s.title)}</strong><span>${esc(s.description)}</span></span>
-        <span class="quest-meta">${meta}</span>
-      </button>`;
-    })
-    .join("");
-  $("#guide-errors").hidden = !v.errors.length;
-  $("#guide-errors").textContent = v.errors.length ? `읽지 못한 스킬: ${v.errors.join(" / ")}` : "";
+async function refreshSkills() {
+  try {
+    const v = await invoke("refresh_skills");
+    state.skillsDir = v.dir;
+    state.skillErrors = v.errors;
+  } catch {}
+  return search();
 }
 
-$("#quests").addEventListener("click", (e) => {
-  const q = e.target.closest("[data-guide]");
-  if (q) return startGuide(q.dataset.guide);
-  const s = e.target.closest("[data-skill-example]");
-  if (s) {
-    input.value = s.dataset.skillExample;
-    input.focus();
-  }
-});
-$("#open-skills-dir").addEventListener("click", () => state.skillsDir && call("open_path", { path: state.skillsDir }));
+// The window is as tall as what it shows, up to MAX_HEIGHT.
+const MAX_HEIGHT = 640;
+let fitted = 0;
+function fit() {
+  const main = getComputedStyle($("#main"));
+  const shown = [resultsEl, jobsEl, $("#settings")].find((el) => !el.hidden);
+  const chrome = $(".bar").offsetHeight + $(".footer").offsetHeight + parseFloat(main.paddingTop) + parseFloat(main.paddingBottom) + 2;
+  const height = Math.min(MAX_HEIGHT, Math.ceil(chrome + (shown?.offsetHeight ?? 0)));
+  if (height === fitted) return;
+  fitted = height;
+  invoke("fit_window", { height }).catch(() => {});
+}
+const fitObserver = new ResizeObserver(fit);
+for (const el of [resultsEl, jobsEl, $("#settings")]) fitObserver.observe(el);
 
 // ---- settings -------------------------------------------------------------
 
 function showJobs() {
   $("#settings").hidden = true;
-  showResults();
+  search();
   input.focus();
 }
 
 async function showSettings() {
-  jobsEl.hidden = true;
-  resultsEl.hidden = true;
-  $("#examples").hidden = true;
   $("#settings").hidden = false;
+  syncView();
   $("#settings-msg").textContent = "";
   const v = await call("get_settings");
   $("#hotkey").value = v.settings.hotkey;
@@ -986,6 +1267,7 @@ $("#settings-save").addEventListener("click", async () => {
     const warning = await invoke("save_settings", { settings });
     await invoke("set_autostart", { enabled: $("#autostart").checked });
     showSettings();
+    refreshSkills();
     $("#settings-msg").textContent = warning ? `저장했습니다. ${warning}` : "저장했습니다";
   } catch (e) {
     $("#settings-msg").textContent = String(e);
@@ -1073,6 +1355,7 @@ function upsert(job) {
     delete state.approvals[job.id];
     delete state.repoChoice[job.id];
   }
+  syncView();
 }
 
 let reloading = null;
@@ -1123,21 +1406,21 @@ listen("jobs-removed", (e) => {
   if (state.expanded && !state.jobs.has(state.expanded)) state.expanded = null;
   renderAll();
 });
-listen("repos-indexed", () => res.query && search());
+listen("repos-indexed", () => (res.query || res.scope === "repos") && search());
 listen("launcher-shown", async () => {
-  await reload();
-  loadSkills();
-  if (res.query) search();
   if ($("#settings").hidden) {
     input.focus();
     input.select();
   }
+  await reload();
+  refreshSkills();
 });
 
 (async () => {
+  input.placeholder = PLACEHOLDER;
+  input.focus();
   await reload();
-  loadSkills();
+  refreshSkills();
   const v = await invoke("get_settings");
   $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
-  input.focus();
 })();

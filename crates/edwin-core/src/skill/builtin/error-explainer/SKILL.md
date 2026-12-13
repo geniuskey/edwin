@@ -4,6 +4,7 @@ description: 프로그램이나 AI 코딩 도구에서 나온 오류 메시지�
 edwin:
   title: 오류 메시지 쉽게 풀이
   kind: agent
+  category: 코딩 입문
   version: 1.0.0
   match:
     - "오류|에러|error|exception|traceback|실패|failed|안\\s*(돼|되|됨)"

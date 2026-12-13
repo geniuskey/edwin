@@ -4,6 +4,7 @@ description: API, 터미널, 깃허브, 프론트엔드처럼 개발·바이브 
 edwin:
   title: 개발 용어 쉽게 풀이
   kind: agent
+  category: 코딩 입문
   version: 1.0.0
   match:
     - "뭐야|뭐예요|뭔가요|뭐에요|뭐지|무엇인가요|무슨\\s*뜻|뜻이?\\s*뭐|란\\s*뭐|차이가?\\s*뭐|개념|용어"

@@ -3,6 +3,8 @@
 //! are compiled in; team and personal folders add or replace them by name.
 //! The rules are in `docs/skills.md`.
 
+pub mod search;
+
 use crate::guide::{self, Guide};
 use regex::Regex;
 use serde::de::IgnoredAny;
@@ -15,6 +17,7 @@ const MAX_SKILL_MD: u64 = 64 * 1024;
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_FILES: usize = 50;
 const MAX_DESCRIPTION: usize = 1024;
+const MAX_CATEGORY: usize = 40;
 
 /// Tool groups a skill may ask for.
 pub const BROWSER: &str = "browser";
@@ -86,6 +89,8 @@ pub enum Source {
 pub struct Meta {
     pub title: Option<String>,
     pub kind: Kind,
+    /// Group the launcher lists the skill under.
+    pub category: Option<String>,
     pub version: Option<String>,
     pub owner: Option<String>,
     #[serde(rename = "match")]
@@ -135,22 +140,6 @@ pub struct Skill {
     pub warnings: Vec<String>,
 }
 
-/// A skill as listed in the launcher.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SkillInfo {
-    pub name: String,
-    pub title: String,
-    pub description: String,
-    pub kind: Kind,
-    pub source: Source,
-    pub version: Option<String>,
-    pub owner: Option<String>,
-    pub site: String,
-    pub steps: Option<usize>,
-    pub example: Option<String>,
-}
-
 impl Skill {
     pub fn title(&self) -> &str {
         self.meta.title.as_deref().unwrap_or(&self.name)
@@ -183,32 +172,21 @@ impl Skill {
             })
     }
 
-    pub fn info(&self) -> SkillInfo {
+    /// The site the skill works on, for display: the guide's, the start
+    /// page's, or the first allowed one.
+    pub fn site(&self) -> String {
         let start = self
             .meta
             .start
             .as_deref()
             .or(self.guide.as_ref().map(|g| g.start.as_str()));
-        let site = self
-            .guide
+        self.guide
             .as_ref()
             .map(|g| g.site.clone())
             .filter(|s| !s.is_empty())
             .or_else(|| start.and_then(host_of))
             .or_else(|| self.meta.sites.first().cloned())
-            .unwrap_or_default();
-        SkillInfo {
-            name: self.name.clone(),
-            title: self.title().to_string(),
-            description: self.description.clone(),
-            kind: self.meta.kind,
-            source: self.source,
-            version: self.meta.version.clone(),
-            owner: self.meta.owner.clone(),
-            site,
-            steps: self.guide.as_ref().map(|g| g.steps.len()),
-            example: self.meta.examples.first().cloned(),
-        }
+            .unwrap_or_default()
     }
 
     /// Every `match` expression matches `text`.
@@ -252,6 +230,12 @@ impl Skill {
         }
         if description.chars().count() > MAX_DESCRIPTION {
             return Err(format!("description은 {MAX_DESCRIPTION}자 이하여야 합니다"));
+        }
+        if let Some(c) = &mut self.meta.category {
+            *c = c.trim().to_string();
+            if c.is_empty() || c.chars().count() > MAX_CATEGORY {
+                return Err(format!("category는 1~{MAX_CATEGORY}자여야 합니다"));
+            }
         }
         if let Some(v) = &self.meta.version {
             semver::Version::parse(v).map_err(|_| format!("version({v})이 semver가 아닙니다"))?;
@@ -560,15 +544,8 @@ pub fn catalog(dirs: &Dirs) -> (Vec<Skill>, Vec<String>) {
     let mut skills = vec![];
     let mut errors = vec![];
     for (name, md, guide_json) in BUILT_IN {
-        let s = parse(
-            md,
-            *guide_json,
-            Source::BuiltIn,
-            None,
-            vec![],
-            Some(name),
-        )
-        .expect("built-in skill");
+        let s = parse(md, *guide_json, Source::BuiltIn, None, vec![], Some(name))
+            .expect("built-in skill");
         add(&mut skills, &mut errors, s, name);
     }
     for dir in dirs.team {
@@ -648,7 +625,11 @@ references/rooms.md를 읽는다.
             if !s.is_guide() {
                 // Agent skills only read public pages: no login, no changes.
                 assert!(s.read_only() && s.guide.is_none(), "{}", s.name);
-                assert!(!s.body.is_empty() && !s.meta.examples.is_empty(), "{}", s.name);
+                assert!(
+                    !s.body.is_empty() && !s.meta.examples.is_empty(),
+                    "{}",
+                    s.name
+                );
                 continue;
             }
             let g = s.guide.as_ref().unwrap();
@@ -685,14 +666,20 @@ references/rooms.md를 읽는다.
             pick("GitHub Actions 워크플로 처음 만드는 방법 알려줘"),
             Some("github-actions")
         );
-        assert_eq!(pick("웹페이지 처음 만들어 보고 싶어 알려줘"), Some("first-web-page"));
+        assert_eq!(
+            pick("웹페이지 처음 만들어 보고 싶어 알려줘"),
+            Some("first-web-page")
+        );
         assert_eq!(pick("HTML이 뭐야?"), Some("tech-terms"));
         assert_eq!(pick("깃허브랑 깃 차이가 뭐예요"), Some("tech-terms"));
         assert_eq!(
             pick("TypeError: x is not a function 이 에러 무슨 뜻이야"),
             Some("error-explainer")
         );
-        assert_eq!(pick("npm install이 안 돼요 도와줘"), Some("error-explainer"));
+        assert_eq!(
+            pick("npm install이 안 돼요 도와줘"),
+            Some("error-explainer")
+        );
         // GitHub guides keep their requests.
         assert_eq!(
             pick("GitHub Pages로 웹사이트 만드는 방법"),
@@ -800,7 +787,7 @@ references/rooms.md를 읽는다.
         assert_eq!(rooms.source, Source::Team);
         assert!(rooms.read_only());
         assert_eq!(rooms.references, ["references/rooms.md"]);
-        assert_eq!(rooms.info().site, "portal.corp.example.com");
+        assert_eq!(rooms.site(), "portal.corp.example.com");
         assert_eq!(
             find_for_request("내일 빈 회의실 찾아줘", &skills).map(|s| s.name.as_str()),
             Some("room-booking")
@@ -902,6 +889,19 @@ references/rooms.md를 읽는다.
         assert!(s.warnings.iter().any(|w| w.contains("회의실 예약")));
         assert!(s.warnings.iter().any(|w| w.contains("page")));
         assert!(err(&base("edwin:\n  kind: guide\n"), None).contains("guide.json"));
+        assert!(err(&base("edwin:\n  category: \"  \"\n"), None).contains("category"));
+        let long = format!("edwin:\n  category: {}\n", "가".repeat(41));
+        assert!(err(&base(&long), None).contains("category"));
+        let s = parse(
+            &base("edwin:\n  category: \" 사내 포털 \"\n"),
+            None,
+            Source::User,
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.meta.category.as_deref(), Some("사내 포털"));
         assert!(err("---\nname: Bad_Name\ndescription: d\n---\n", None).contains("name"));
         // Standard fields are fine.
         parse(

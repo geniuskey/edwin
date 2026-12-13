@@ -4,6 +4,7 @@ description: 저장소의 README나 index.html을 무료 웹사이트로 게시�
 edwin:
   title: GitHub Pages로 웹사이트 게시하기
   kind: guide
+  category: GitHub
   match:
     - "(^|[^a-z])pages([^a-z]|$)|페이지스|(깃허브|github|깃헙)\\s*페이지|(웹\\s*사이트|홈페이지|사이트\\s*(게시|배포|공개)|정적\\s*사이트).*(github|깃허브|깃헙|(^|[^a-z])(git|repos?|repository)([^a-z]|$)|저장소|리포지토리|레포([^트]|$))|(github|깃허브|깃헙|(^|[^a-z])(git|repos?|repository)([^a-z]|$)|저장소|리포지토리|레포([^트]|$)).*(웹\\s*사이트|홈페이지|사이트\\s*(게시|배포|공개)|정적\\s*사이트)"
   examples:

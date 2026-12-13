@@ -131,6 +131,37 @@ async fn decline_changes_nothing() {
 }
 
 #[tokio::test]
+async fn picked_task_runs_without_interpretation() {
+    let root = fixture("node -e \"process.exit(0)\"");
+    let (jobs, mut rx) = manager(&root);
+    // Nothing to run a request with, or to run at all.
+    assert!(jobs.submit_with("  ", "dev-setup").is_err());
+    assert!(jobs.submit_with("", "tech-terms").is_err());
+    assert!(jobs.submit_with("해줘", "no-such-skill").is_err());
+    if !has_npm() {
+        return;
+    }
+    // No setup word: the rules alone would not see a build here.
+    let id = jobs
+        .submit_with("EdwinFixtureRepo를 봐줘", "dev-setup")
+        .unwrap();
+    let j = wait_for(&mut rx, |j| j.status == JobStatus::AwaitingApproval).await;
+    assert_eq!(j.interpreted_by, "user");
+    assert!(j.steps.iter().all(|s| s.id != "interpret"));
+    assert!(j.target.as_deref().unwrap().ends_with("EdwinFixtureRepo"));
+    jobs.respond(
+        &id,
+        Response::Approve {
+            approved: false,
+            change_ids: vec![],
+        },
+    )
+    .unwrap();
+    wait_for(&mut rx, |j| j.status.is_finished()).await;
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
 async fn failed_build_reports_command_and_error() {
     if !has_npm() {
         return;

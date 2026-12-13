@@ -25,6 +25,7 @@ description: 사내 포털에서 회의실 예약 현황과 빈 회의실을 조
 edwin:
   title: 회의실 예약 현황
   kind: agent
+  category: 사내 포털
   version: 1.0.0
   owner: 사내도구팀 (#edwin-skills)
   match: ["회의실", "(예약|현황|비어|빈)"]
@@ -55,7 +56,8 @@ edwin:
 
 | 필드 | 기본값 | 규칙 |
 |---|---|---|
-| `title` | `name` | 런처 목록과 "할 일" 줄에 보이는 한국어 이름 |
+| `title` | `name` | 런처 검색 결과와 "할 일" 줄에 보이는 한국어 이름. 런처 검색에서 가장 크게 반영되므로 사용자가 입력할 만한 단어를 넣음 |
+| `category` | 없음 | 런처의 스킬 목록에서 묶어 보여 줄 분류(예: `사내 포털`, `GitHub`). 1~40자, 앞뒤 공백은 지움. 비었거나 길면 오류. 런처 검색어로도 쓰임 |
 | `kind` | `agent` | `agent`: LLM이 도구로 수행. `guide`: `guide.json`을 단계별 가이드로 실행(LLM 불필요) |
 | `version` | 없음 | semver. 같은 `name`이 여러 곳에 있을 때 표시용 |
 | `owner` | 없음 | 문의처. 오류 표시에 함께 보여 줌 |
@@ -106,13 +108,13 @@ edwin:
 1. 내장: `crates/edwin-core/src/skill/builtin/<name>/` (바이너리에 포함, `skill/mod.rs`의 `BUILT_IN`에 `guide`/`agent`로 등록. 내장 skill은 `references/`를 쓸 수 없음)
 2. 팀: 설정 ‘팀 스킬 폴더’(`skillDirs`)의 폴더들, 적은 순서대로
 3. 예전 가이드: `<설정 폴더>/guides/*.json`을 `kind: guide` skill로 읽음
-4. 개인: `<설정 폴더>/skills/` (런처의 ‘스킬 폴더’)
+4. 개인: `<설정 폴더>/skills/` (런처에서 `>스킬 폴더 열기`)
 
 설정 ‘끌 스킬 이름’(`disabledSkills`)에 있는 `name`은 불러오지 않습니다. 각 폴더에서는 `SKILL.md`가 있는 하위 폴더만 skill로 봅니다.
 
 ### 검증
 
-skill별로 검증하고, 실패한 skill만 빼고 나머지는 씁니다. 오류는 런처의 skill 목록에 `경로: 이유 (owner)`로 보여 줍니다(지금 가이드 오류 표시와 같음).
+skill별로 검증하고, 실패한 skill만 빼고 나머지는 씁니다. 오류는 런처의 빈 입력창과 `/` 스킬 목록 아래 ‘확인이 필요한 스킬’에 `경로: 이유 (owner)`로 보여 줍니다.
 
 - frontmatter 파싱, 필수 필드, `name` 형식과 폴더 이름 일치
 - `match` 정규식 컴파일, `examples`가 있으면 모두 `match`에 맞는지. `kind: guide`의 예시가 안내 요청 단어 검사(아래)를 통과하지 못하면 skill은 쓰되 “규칙으로는 이 가이드가 골라지지 않는다”는 경고를 오류 목록에 보여 줌(LLM 라우터로는 골라질 수 있음)
@@ -124,7 +126,7 @@ skill별로 검증하고, 실패한 skill만 빼고 나머지는 씁니다. 오�
 
 ### 고르는 순서
 
-1. 런처 목록에서 직접 고름: 가이드는 바로 시작하고, agent skill은 `examples`의 첫 문장을 입력창에 넣음
+1. 런처 검색에서 직접 고름: 입력하는 대로 `title`, `name`, `category`, `description`, `examples`, 사이트에서 skill을 찾음(여러 단어는 모두 맞아야 함. 한글은 글자를 조합하는 중에도 찾고, `title`은 초성 `ㅈㅈㅅ`으로도 찾음). 가이드는 고르면 바로 시작함. agent skill은 고르면 요청이 그 skill로 고정되고, 이어서 적은 요청을 해석 없이 그 skill로 바로 실행함(아래 2~4를 거치지 않음). 내장 작업(셋업·Actions 조회·웹 작업)도 같은 목록에서 같은 방식으로 고름
 2. 규칙: `match`가 맞는 skill을 개인 > 팀 > 내장 순으로 찾음. `kind: guide`는 배우려는 요청이어야 함
    - 안내 요청 단어: 가이드, 튜토리얼, tutorial, guide, 가르쳐, 배우/배워, 익히, 어떻게, 방법, “…는 법”, “법 알려”, how to, 따라 하
    - “…하는 거 알려”, “안내해”는 GitHub 맥락 단어(github, 깃허브, 깃헙, git, repo, 저장소, 리포지토리, 레포, pages, actions, workflow, 워크플로)가 함께 있을 때만 안내 요청으로 봄
@@ -139,5 +141,6 @@ skill별로 검증하고, 실패한 skill만 빼고 나머지는 씁니다. 오�
 ## 6. 코드 위치
 
 - `crates/edwin-core/src/skill/mod.rs`: 형식, 검증, 불러오기(`catalog`), 규칙 선택(`find_for_request`)
-- `crates/edwin-core/src/jobs.rs`: 요청 해석 순서, `run_skill`(guide → 가이드 실행, agent → 웹 작업)
+- `crates/edwin-core/src/skill/search.rs`: 런처 검색(`SkillIndex`: 메모리에 둔 목록, 점수, 초성·조합 중 한글 맞추기, 사용 빈도)
+- `crates/edwin-core/src/jobs.rs`: 요청 해석 순서, 직접 고른 skill 실행(`submit_with`), `run_skill`(guide → 가이드 실행, agent → 웹 작업)
 - `crates/edwin-core/src/browser_job.rs`: skill 절이 붙은 시스템 프롬프트, `read_skill_file`, `gate`(sites, 읽기 전용, strict)

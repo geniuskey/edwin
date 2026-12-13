@@ -10,37 +10,28 @@
     <div id="app">
       <header class="bar" data-tauri-drag-region>
         <img class="logo" src="logo.png" alt="" draggable="false" data-tauri-drag-region />
+        <button id="scope-chip" class="scope-chip" title="스킬 지정 해제 (Backspace)" hidden></button>
         <input
           id="request"
           type="text"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="results-list"
+          aria-autocomplete="list"
           autocomplete="off"
           spellcheck="false"
-          placeholder="저장소 이름을 찾거나, 할 일을 맡기세요"
           aria-label="요청"
         />
-        <button id="submit" class="icon-btn" title="실행 (Enter)" aria-label="실행">↵</button>
         <button id="toggle-settings" class="icon-btn" title="설정" aria-label="설정">⚙</button>
       </header>
 
       <main id="main">
-        <section id="results" class="results" role="listbox" aria-label="검색 결과" hidden></section>
-
-        <section id="examples" class="examples" hidden>
-          <p class="muted">이렇게 요청해 보세요</p>
-          <button class="chip" data-example="이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.">이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.</button>
-          <button class="chip" data-example="내 GitHub 프로젝트 중 이번 주에 실패한 Actions를 모아줘.">내 GitHub 프로젝트 중 이번 주에 실패한 Actions를 모아줘.</button>
-          <button class="chip" data-example="Hacker News 첫 페이지에서 인기 글 5개를 골라 한 줄씩 요약해줘.">Hacker News 첫 페이지에서 인기 글 5개를 골라 한 줄씩 요약해줘.</button>
-          <button class="chip" data-example="GitHub에 저장소 만드는 법 알려줘">GitHub에 저장소 만드는 법 알려줘</button>
-          <div class="quests-head">
-            <p class="muted">스킬 — 가이드는 실제 화면 위에서 한 단계씩 따라 해요</p>
-            <button id="open-skills-dir" class="link" title="이 폴더에 SKILL.md가 든 스킬 폴더를 넣으면 목록에 추가됩니다">스킬 폴더</button>
-          </div>
-          <div id="quests" class="quests"></div>
-          <p id="guide-errors" class="hint error" hidden></p>
+        <section id="results" class="results" hidden>
+          <div id="results-list" class="r-list" role="listbox" aria-label="검색 결과"></div>
+          <aside id="detail" class="detail" aria-live="polite" hidden></aside>
         </section>
 
         <section id="jobs" aria-live="polite"></section>
-        <div id="toasts" aria-live="assertive"></div>
 
         <section id="settings" class="settings" hidden>
           <h2>설정</h2>
@@ -163,13 +154,13 @@
             <button id="quit" class="btn ghost small">Edwin 종료</button>
           </div>
         </section>
+        <div id="toasts" aria-live="assertive"></div>
       </main>
 
       <footer class="footer" data-tauri-drag-region>
-        <span><kbd>Enter</kbd> 실행</span>
-        <span><kbd>Esc</kbd> 닫기 (작업은 계속됨)</span>
+        <span id="footer-keys" class="footer-keys" data-tauri-drag-region></span>
         <span id="footer-hotkey"></span>
-        <button id="clear-finished" class="link">끝난 작업 지우기</button>
+        <button id="clear-finished" class="link" hidden>끝난 작업 지우기</button>
       </footer>
     </div>
     <script src="app.js"></script>

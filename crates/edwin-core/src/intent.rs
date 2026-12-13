@@ -56,6 +56,26 @@ impl Intent {
     }
 }
 
+/// Names of the built-in tasks, as the launcher lists them next to skills.
+pub const DEV_SETUP: &str = "dev-setup";
+pub const ACTIONS_FAILURES: &str = "actions-failures";
+pub const WEB_TASK: &str = "web-task";
+
+/// The built-in task `name` applied to `text`, for a request the user scoped
+/// to that task in the launcher.
+pub fn for_task(name: &str, text: &str) -> Option<Intent> {
+    match name {
+        DEV_SETUP => Some(Intent::DevSetup {
+            repo_hint: repo_hint(text),
+        }),
+        ACTIONS_FAILURES => Some(Intent::ActionsFailures {
+            period: period(text),
+        }),
+        WEB_TASK => Some(Intent::WebTask),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Interpretation {
     pub intent: Intent,
