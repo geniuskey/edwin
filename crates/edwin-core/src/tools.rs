@@ -217,6 +217,18 @@ fn dotnet_major(c: Option<&Constraint>) -> u64 {
         .unwrap_or(8)
 }
 
+/// The SDK feature band global.json asks for ("8.0.3xx"), if any.
+pub fn dotnet_band(c: Option<&Constraint>) -> Option<String> {
+    let v = c?.min_version()?;
+    (v.patch >= 100).then(|| format!("{}.{}.{}xx", v.major, v.minor, v.patch / 100))
+}
+
+pub fn dotnet_band_note(band: String) -> String {
+    format!(
+        "global.json이 .NET SDK {band} 기능 밴드를 요구합니다. winget은 그 메이저의 최신 SDK만 설치하므로, 맞지 않으면 dotnet.microsoft.com에서 {band} SDK를 설치하거나 global.json의 rollForward를 조정하세요."
+    )
+}
+
 pub fn install_plan(
     tool: Tool,
     constraint: Option<&Constraint>,
@@ -329,9 +341,11 @@ fn windows_plan(
                 ])
             }
         }
+        // Build Tools already installed without the C++ workload: winget
+        // refuses to reinstall, so add the workload with the VS installer.
         Tool::MsvcBuildTools => InstallPlan {
             commands: vec![format!(
-                "{} --override \"--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"",
+                "{} --override \"--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\" || \"%ProgramFiles(x86)%\\Microsoft Visual Studio\\Installer\\setup.exe\" modify --channelId VisualStudio.17.Release --productId Microsoft.VisualStudio.Product.BuildTools --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --wait",
                 winget("Microsoft.VisualStudio.2022.BuildTools")
             )],
             automatic: true,
@@ -339,10 +353,20 @@ fn windows_plan(
         },
         Tool::Python => auto(vec![winget(&format!("Python.Python.{}", python_minor(c)))]),
         Tool::Go => auto(vec![wg("GoLang.Go")]),
-        Tool::DotNet => auto(vec![winget(&format!(
-            "Microsoft.DotNet.SDK.{}",
-            dotnet_major(c)
-        ))]),
+        Tool::DotNet => {
+            let id = format!("Microsoft.DotNet.SDK.{}", dotnet_major(c));
+            // The same major may be installed in an older feature band.
+            let command = if upgrade {
+                format!("{} || {}", winget(&id), winget_upgrade(&id))
+            } else {
+                winget(&id)
+            };
+            InstallPlan {
+                commands: vec![command],
+                automatic: true,
+                note: dotnet_band(c).map(dotnet_band_note),
+            }
+        }
         Tool::Java => auto(vec![winget(&format!(
             "EclipseAdoptium.Temurin.{}.JDK",
             java_major(c)
@@ -461,6 +485,25 @@ mod tests {
         assert_eq!(java_major(Constraint::at_least("17").as_ref()), 21);
         assert_eq!(java_major(Constraint::pin("11", false).as_ref()), 11);
         assert_eq!(dotnet_major(Constraint::at_least("9.0").as_ref()), 9);
+        let band = Constraint::dotnet_sdk("8.0.300", None)
+            .unwrap()
+            .and(&Constraint::at_least("8.0").unwrap());
+        assert_eq!(dotnet_band(Some(&band)).as_deref(), Some("8.0.3xx"));
+        assert_eq!(dotnet_band(Constraint::at_least("8.0").as_ref()), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_tools_are_not_reinstalled() {
+        let msvc = install_plan(Tool::MsvcBuildTools, None, false, None);
+        assert!(msvc.commands[0].contains(
+            r#"|| "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\setup.exe" modify "#
+        ));
+        let c = Constraint::dotnet_sdk("8.0.300", None);
+        let dotnet = install_plan(Tool::DotNet, c.as_ref(), true, None);
+        assert!(dotnet.commands[0].contains("|| winget upgrade --id Microsoft.DotNet.SDK.8 "));
+        assert!(dotnet.note.unwrap().contains("8.0.3xx"));
+        assert!(!install_plan(Tool::DotNet, c.as_ref(), false, None).commands[0].contains("||"));
     }
 
     #[test]

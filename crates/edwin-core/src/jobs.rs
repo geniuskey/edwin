@@ -463,7 +463,7 @@ async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
     jc.start_step("interpret", "요청 해석", StepKind::Read);
     let skills = jc.ctx().skills();
     // A skill's own rules match: no need to ask the LLM.
-    if let Some(s) = crate::skill::find_for_request(request, &skills) {
+    if let Some(s) = skill_for_request(request, &skills) {
         let i = intent::Interpretation {
             intent: skill_intent(s),
             by: "rules",
@@ -486,6 +486,13 @@ async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
         }
     }
     finish_interpret(jc, intent::interpret_with_rules(request), &note)
+}
+
+/// The skill whose rules pick `request`. Agent skills yield to a built-in
+/// task the rules clearly see; guides only match requests to learn.
+fn skill_for_request<'a>(request: &str, skills: &'a [Skill]) -> Option<&'a Skill> {
+    crate::skill::find_for_request(request, skills)
+        .filter(|s| s.is_guide() || !intent::is_builtin_task(request))
 }
 
 fn skill_intent(s: &Skill) -> Intent {
@@ -558,6 +565,27 @@ mod tests {
         fn jobs_removed(&self, ids: &[String]) {
             self.removed.lock().unwrap().extend_from_slice(ids);
         }
+    }
+
+    #[test]
+    fn built_in_tasks_beat_agent_skills() {
+        let (skills, _) = crate::skill::catalog(&crate::skill::Dirs::default());
+        let pick = |t: &str| skill_for_request(t, &skills).map(|s| s.name.as_str());
+        assert_eq!(pick("이번 주 실패한 Actions 뭐 있어?"), None);
+        assert_eq!(pick("어제 CI 실패한 거 뭐야?"), None);
+        assert_eq!(
+            pick("이 에러 무슨 뜻이야? npm ERR! code ENOENT"),
+            Some("error-explainer")
+        );
+        assert_eq!(
+            pick("빌드가 실패했는데 왜 그런지 설명해줘"),
+            Some("error-explainer")
+        );
+        assert_eq!(pick("API가 뭐야?"), Some("tech-terms"));
+        assert_eq!(
+            pick("GitHub Actions 워크플로 처음 만드는 방법 알려줘"),
+            Some("github-actions")
+        );
     }
 
     #[tokio::test]

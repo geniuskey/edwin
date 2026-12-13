@@ -34,22 +34,22 @@ impl Constraint {
         self.alternatives.iter().any(|r| r.matches(&release))
     }
 
-    /// Lowest major.minor that satisfies the constraint, used to pick an
-    /// installer version.
+    /// Lowest version that satisfies the constraint, used to pick an
+    /// installer version: the highest lower bound of each alternative.
     pub fn min_version(&self) -> Option<Version> {
-        let mut best: Option<Version> = None;
-        for req in &self.alternatives {
-            for c in &req.comparators {
-                use semver::Op::*;
-                if matches!(c.op, Exact | Greater | GreaterEq | Tilde | Caret | Wildcard) {
-                    let v = Version::new(c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0));
-                    if best.as_ref().is_none_or(|b| v < *b) {
-                        best = Some(v);
-                    }
-                }
-            }
-        }
-        best
+        self.alternatives
+            .iter()
+            .filter_map(|req| {
+                req.comparators
+                    .iter()
+                    .filter(|c| {
+                        use semver::Op::*;
+                        matches!(c.op, Exact | Greater | GreaterEq | Tilde | Caret | Wildcard)
+                    })
+                    .map(|c| Version::new(c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0)))
+                    .max()
+            })
+            .min()
     }
 
     /// npm-style range: ">=18", "^20.11", "18.x", ">=18 <21", "16 || 18".
@@ -306,6 +306,22 @@ mod tests {
             .unwrap()
             .and(&Constraint::pin("20", false).unwrap());
         assert!(both.matches(&v("20.1.0")) && !both.matches(&v("22.1.0")));
+    }
+
+    #[test]
+    fn min_version_takes_the_highest_bound_of_each_alternative() {
+        let sdk = Constraint::dotnet_sdk("8.0.300", None)
+            .unwrap()
+            .and(&Constraint::at_least("8.0").unwrap());
+        assert_eq!(sdk.min_version(), Some(Version::new(8, 0, 300)));
+        let py = Constraint::pep440(">=3.9")
+            .unwrap()
+            .and(&Constraint::pin("3.12", true).unwrap());
+        assert_eq!(py.min_version(), Some(Version::new(3, 12, 0)));
+        assert_eq!(
+            Constraint::npm(">=20 || ^18.2").unwrap().min_version(),
+            Some(Version::new(18, 2, 0))
+        );
     }
 
     #[test]

@@ -77,22 +77,33 @@ static SETUP_WORDS: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// Setup words that outweigh web words ("웹 프로젝트 빌드 환경 준비해줘").
 static STRONG_SETUP_WORDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(빌드|build|컴파일|compile|개발\s*환경|환경\s*(구성|설정|준비))").unwrap()
+    Regex::new(r"(?i)(빌드|build|컴파일|compile|셋업|세팅|setup|set\s*up|개발\s*환경|환경\s*(구성|설정|준비))").unwrap()
 });
 /// Web signals no setup word outweighs: an address or a browser action.
-static STRONG_WEB_WORDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(https?://|www\.|(?-u:\b)[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|io|dev|kr|ai|app)(?-u:\b)|로그인|접속|클릭|눌러)",
-    )
-    .unwrap()
-});
-/// Websites and browser work: "사이트", "로그인해서", "example.com".
+static STRONG_WEB_WORDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(https?://|www\.|로그인|접속|클릭|눌러)").unwrap());
+/// Websites and browser work: "사이트", "로그인해서", "위키백과에서 … 요약해줘".
 static WEB_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(https?://|www\.|\b[a-z0-9-]+\.(com|net|org|io|dev|kr|co\.kr|go\.kr|ai|app)\b|웹|사이트|홈페이지|브라우저|browser|페이지|로그인|접속|들어가|열어서|클릭|예약|신청|주문|장바구니|메일|게시판|글\s*(올려|써)|댓글|검색해서|찾아서\s*(알려|정리)|폼|양식)",
+        r"(?i)(https?://|www\.|웹|사이트|홈페이지|브라우저|browser|페이지|로그인|접속|들어가|열어서|클릭|예약|신청|주문|장바구니|메일|게시판|글\s*(올려|써)|댓글|검색|찾아서\s*(알려|정리)|폼|양식|위키|wiki|뉴스|news|블로그|유튜브|youtube|요약)",
     )
     .unwrap()
 });
+/// A lowercase web address ("example.com", "jenkins.corp.com"). Case matters:
+/// "ASP.NET" and "VB.NET" are technologies, not sites.
+static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u:\b)[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|io|dev|kr|ai|app)(?-u:\b)")
+        .unwrap()
+});
+/// Technology names that look like addresses.
+const TECH_NAMES: &[&str] = &["asp.net", "vb.net", "ado.net", "socket.io", "pusher.io"];
+
+fn has_domain(text: &str) -> bool {
+    DOMAIN
+        .find_iter(text)
+        .any(|m| !TECH_NAMES.contains(&m.as_str()))
+}
+
 static LAST_DAYS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:최근|지난)\s*(\d{1,3})\s*일").unwrap());
 /// "FolderAI를 빌드", "edwin 저장소", "folder-ai 프로젝트의".
@@ -197,12 +208,23 @@ pub fn period(text: &str) -> Period {
     }
 }
 
+/// A request the built-in rules clearly own, ahead of agent skills' match
+/// rules: failed Actions, or setting up a build that is not about an error.
+pub fn is_builtin_task(text: &str) -> bool {
+    match interpret_with_rules(text).intent {
+        Intent::ActionsFailures { .. } => true,
+        Intent::DevSetup { .. } => !FAIL_WORDS.is_match(text),
+        _ => false,
+    }
+}
+
 pub fn interpret_with_rules(text: &str) -> Interpretation {
     let intent = if ACTIONS_WORDS.is_match(text) && FAIL_WORDS.is_match(text) {
         Intent::ActionsFailures {
             period: period(text),
         }
     } else if STRONG_WEB_WORDS.is_match(text)
+        || has_domain(text)
         || (!STRONG_SETUP_WORDS.is_match(text) && WEB_WORDS.is_match(text))
     {
         Intent::WebTask
@@ -278,6 +300,10 @@ mod tests {
             "example.com에 로그인해서 이번 달 청구서 찾아줘",
             "회사 게시판에 공지 글 올려줘",
             "https://news.ycombinator.com 상위 글 5개 알려줘",
+            "위키백과에서 러스트 언어 역사 요약해줘",
+            "Hacker News 인기 글 5개 요약해줘",
+            "구글에서 검색해서 맛집 찾아줘",
+            "github.io 블로그 글 목록 알려줘",
         ] {
             assert_eq!(interpret_with_rules(t).intent, Intent::WebTask, "{t}");
         }
@@ -326,6 +352,12 @@ mod tests {
             "웹 프로젝트 빌드 환경 준비해줘",
             "홈페이지 저장소 빌드할 수 있게 해줘",
             "브라우저 확장 프로젝트를 빌드해줘",
+            "ASP.NET 프로젝트 빌드할 수 있게 준비해줘",
+            "VB.NET 앱 컴파일 환경 준비해줘",
+            "socket.io 서버 프로젝트 빌드해줘",
+            "React 웹 프로젝트 셋업해줘",
+            "홈페이지 프로젝트 셋업해줘",
+            "블로그 저장소 개발환경 세팅해줘",
         ] {
             assert!(
                 matches!(interpret_with_rules(t).intent, Intent::DevSetup { .. }),
