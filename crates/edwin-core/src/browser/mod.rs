@@ -131,12 +131,20 @@ mod foreground {
     };
     use windows_sys::core::BOOL;
 
-    struct Search {
-        pid: u32,
-        title: String,
-        best: HWND,
-        any: HWND,
-    }
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::PROPERTYKEY;
+    use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows_sys::Win32::UI::Shell::ExtractIconExW;
+    use windows_sys::Win32::UI::Shell::PropertiesSystem::SHGetPropertyStoreForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HICON, ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON,
+    };
+    use windows_sys::core::{GUID, HRESULT};
+
+    const APP_ID: &str = "Edwin.Browser";
+    const APP_NAME: &str = "Edwin";
 
     fn text(h: HWND, class: bool) -> String {
         let mut buf = [0u16; 512];
@@ -148,6 +156,11 @@ mod foreground {
             }
         };
         String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    struct Search {
+        pid: u32,
+        found: Vec<(HWND, String)>,
     }
 
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
@@ -162,33 +175,138 @@ mod foreground {
             return 1;
         }
         let title = text(h, false);
-        if title.is_empty() {
-            return 1;
-        }
-        if s.any.is_null() {
-            s.any = h;
-        }
-        if !s.title.is_empty() && title.starts_with(&s.title) {
-            s.best = h;
-            return 0;
+        if !title.is_empty() {
+            s.found.push((h, title));
         }
         1
+    }
+
+    /// The browser's visible top-level windows, with their titles.
+    fn windows(pid: u32) -> Vec<(HWND, String)> {
+        let mut s = Search { pid, found: vec![] };
+        unsafe { EnumWindows(Some(each), &mut s as *mut Search as LPARAM) };
+        s.found
+    }
+
+    #[repr(C)]
+    struct PropVariant {
+        vt: u16,
+        reserved: [u16; 3],
+        value: *const u16,
+        pad: usize,
+    }
+
+    #[repr(C)]
+    struct PropertyStoreVtbl {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_count: usize,
+        get_at: usize,
+        get_value: usize,
+        set_value: unsafe extern "system" fn(
+            *mut c_void,
+            *const PROPERTYKEY,
+            *const PropVariant,
+        ) -> HRESULT,
+        commit: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    }
+
+    const IID_IPROPERTYSTORE: GUID = GUID::from_u128(0x886d8eeb_8cf2_4446_8d02_cdba1dbdcf99);
+    const PKEY_APP_USER_MODEL: GUID = GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3);
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    /// Edwin's own icons (large, small), from its executable.
+    fn icons() -> (HICON, HICON) {
+        static ICONS: OnceLock<(usize, usize)> = OnceLock::new();
+        let (l, s) = *ICONS.get_or_init(|| {
+            let Ok(exe) = std::env::current_exe() else {
+                return (0, 0);
+            };
+            let path = wide(&exe.to_string_lossy());
+            let (mut large, mut small): (HICON, HICON) =
+                (std::ptr::null_mut(), std::ptr::null_mut());
+            unsafe { ExtractIconExW(path.as_ptr(), 0, &mut large, &mut small, 1) };
+            (large as usize, small as usize)
+        });
+        (l as HICON, s as HICON)
+    }
+
+    /// Give the window an app identity of Edwin's own, so the taskbar groups
+    /// it apart from the user's Edge, under Edwin's name and icon.
+    fn brand_window(h: HWND) {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let props = [
+            (2, format!("\"{exe}\"")),
+            (3, format!("{exe},0")),
+            (4, APP_NAME.to_string()),
+            (5, APP_ID.to_string()),
+        ];
+        unsafe {
+            CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+            let mut store: *mut c_void = std::ptr::null_mut();
+            if SHGetPropertyStoreForWindow(h, &IID_IPROPERTYSTORE, &mut store) >= 0
+                && !store.is_null()
+            {
+                let vtbl = &**(store as *mut *const PropertyStoreVtbl);
+                for (pid, value) in &props {
+                    let key = PROPERTYKEY {
+                        fmtid: PKEY_APP_USER_MODEL,
+                        pid: *pid,
+                    };
+                    let text = wide(value);
+                    let var = PropVariant {
+                        vt: 31, // VT_LPWSTR
+                        reserved: [0; 3],
+                        value: text.as_ptr(),
+                        pad: 0,
+                    };
+                    (vtbl.set_value)(store, &key, &var);
+                }
+                (vtbl.commit)(store);
+                (vtbl.release)(store);
+            }
+            let (large, small) = icons();
+            if !large.is_null() {
+                SendMessageW(h, WM_SETICON, ICON_BIG as usize, large as isize);
+            }
+            if !small.is_null() {
+                SendMessageW(h, WM_SETICON, ICON_SMALL as usize, small as isize);
+            }
+        }
+    }
+
+    /// Brand the browser's windows not branded yet.
+    pub fn brand(pid: u32) {
+        static DONE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+        let current: HashSet<usize> = windows(pid).into_iter().map(|(h, _)| h as usize).collect();
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let done = done.get_or_insert_with(HashSet::new);
+        done.retain(|h| current.contains(h));
+        for h in current {
+            if done.insert(h) {
+                brand_window(h as HWND);
+            }
+        }
     }
 
     /// Bring the browser's window showing `title` (else any of its windows)
     /// to the foreground.
     pub fn raise(pid: u32, title: &str) {
-        let mut s = Search {
-            pid,
-            title: title.to_string(),
-            best: std::ptr::null_mut(),
-            any: std::ptr::null_mut(),
-        };
-        unsafe { EnumWindows(Some(each), &mut s as *mut Search as LPARAM) };
-        let h = if s.best.is_null() { s.any } else { s.best };
-        if h.is_null() {
+        let found = windows(pid);
+        let h = found
+            .iter()
+            .find(|(_, t)| !title.is_empty() && t.starts_with(title))
+            .or(found.first())
+            .map(|(h, _)| *h);
+        let Some(h) = h else {
             return;
-        }
+        };
         unsafe {
             if IsIconic(h) != 0 {
                 ShowWindow(h, SW_RESTORE);
@@ -214,6 +332,38 @@ mod foreground {
             SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
             SetForegroundWindow(h);
         }
+    }
+}
+
+/// Name the profile "Edwin": the browser shows it in window titles and on
+/// its profile button.
+fn name_profile(profile: &Path) {
+    let path = profile.join("Local State");
+    let mut state: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({}));
+    let Some(root) = state.as_object_mut() else {
+        return;
+    };
+    let entry = root
+        .entry("profile")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .map(|p| p.entry("info_cache").or_insert_with(|| json!({})))
+        .and_then(Value::as_object_mut)
+        .map(|c| c.entry("Default").or_insert_with(|| json!({})))
+        .and_then(Value::as_object_mut);
+    let Some(entry) = entry else {
+        return;
+    };
+    if entry.get("name").and_then(Value::as_str) == Some("Edwin") {
+        return;
+    }
+    entry.insert("name".into(), json!("Edwin"));
+    entry.insert("is_using_default_name".into(), json!(false));
+    if let Ok(text) = serde_json::to_string(&state) {
+        let _ = std::fs::write(&path, text);
     }
 }
 
@@ -248,6 +398,8 @@ pub struct Browser {
     /// Tab inventory last reported to Claude, to send `browser_state` only on change.
     last_reported: Option<Value>,
     pub executable: PathBuf,
+    #[cfg(windows)]
+    pid: Option<u32>,
 }
 
 /// What a call would do, for the approval gate and the UI.
@@ -347,6 +499,7 @@ impl Browser {
             }
             let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
         }
+        name_profile(profile);
         let mut cmd = tokio::process::Command::new(executable);
         cmd.arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -394,6 +547,8 @@ impl Browser {
             next_tab: 1,
             last_reported: None,
             executable: executable.to_path_buf(),
+            #[cfg(windows)]
+            pid: None,
         }
     }
 
@@ -475,27 +630,33 @@ impl Browser {
         #[cfg(windows)]
         if let Some(pid) = self.browser_pid().await {
             let title = self.tab(None).map(|t| t.title.clone()).unwrap_or_default();
+            foreground::brand(pid);
             foreground::raise(pid, &title);
         }
         Ok(())
     }
 
     #[cfg(windows)]
-    async fn browser_pid(&self) -> Option<u32> {
-        if let Some(id) = self.child.as_ref().and_then(Child::id) {
-            return Some(id);
+    async fn browser_pid(&mut self) -> Option<u32> {
+        if self.pid.is_none() {
+            self.pid = match self.child.as_ref().and_then(Child::id) {
+                Some(id) => Some(id),
+                None => {
+                    let info = self
+                        .cdp
+                        .call("SystemInfo.getProcessInfo", json!({}), None)
+                        .await
+                        .ok()?;
+                    info["processInfo"]
+                        .as_array()?
+                        .iter()
+                        .find(|p| p["type"] == "browser")
+                        .and_then(|p| p["id"].as_u64())
+                        .map(|id| id as u32)
+                }
+            };
         }
-        let info = self
-            .cdp
-            .call("SystemInfo.getProcessInfo", json!({}), None)
-            .await
-            .ok()?;
-        info["processInfo"]
-            .as_array()?
-            .iter()
-            .find(|p| p["type"] == "browser")
-            .and_then(|p| p["id"].as_u64())
-            .map(|id| id as u32)
+        self.pid
     }
 
     /// Match our tab list to the browser's pages. Returns tabs that appeared.
@@ -559,6 +720,10 @@ impl Browser {
             .is_none_or(|a| !self.tabs.iter().any(|t| &t.tab_id == a))
         {
             self.active = self.tabs.last().map(|t| t.tab_id.clone());
+        }
+        #[cfg(windows)]
+        if let Some(pid) = self.browser_pid().await {
+            foreground::brand(pid);
         }
         Ok(opened)
     }
