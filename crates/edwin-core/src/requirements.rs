@@ -83,6 +83,7 @@ fn safe_version(v: &str) -> bool {
 
 fn safe_channel(ch: &str) -> bool {
     !ch.is_empty()
+        && !ch.starts_with('-')
         && ch
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
@@ -498,15 +499,12 @@ fn detect_dotnet(root: &Path, d: &Path, p: &mut Profile) {
     let tfm = Regex::new(r"<TargetFrameworks?>\s*([^<]+)</TargetFrameworks?>").unwrap();
     let mut constraint = None;
     let mut sources = vec![];
-    if let Some(v) = read(&global)
+    let sdk = read(&global)
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|j| {
-            j.pointer("/sdk/version")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        })
-    {
-        constraint = Constraint::pin(&v, false);
+        .and_then(|j| j.get("sdk").cloned());
+    if let Some(v) = sdk.as_ref().and_then(|s| s.get("version")?.as_str()) {
+        let roll = sdk.as_ref().and_then(|s| s.get("rollForward")?.as_str());
+        constraint = Constraint::dotnet_sdk(v, roll);
         sources.push(format!("{} sdk.version", label(root, &global)));
     }
     for proj in projects
@@ -727,7 +725,16 @@ mod tests {
         .unwrap();
         std::fs::write(d.join("go.mod"), "module x\n\ngo 1.22\n").unwrap();
         std::fs::write(d.join("App.csproj"), "<Project><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>").unwrap();
+        std::fs::write(
+            d.join("global.json"),
+            r#"{"sdk":{"version":"8.0.100","rollForward":"latestFeature"}}"#,
+        )
+        .unwrap();
         let p = analyze(&d);
+        let dotnet = req(&p, Tool::DotNet).constraint.as_ref().unwrap();
+        assert!(
+            dotnet.matches(&Version::new(8, 0, 204)) && !dotnet.matches(&Version::new(9, 0, 100))
+        );
         assert!(
             req(&p, Tool::Python)
                 .constraint
@@ -795,7 +802,7 @@ mod tests {
         assert!(p.rust_toolchain.is_none());
         assert_eq!(p.notes.len(), 3, "{:?}", p.notes);
         assert!(safe_version("4.1.0-rc.1+sha") && safe_channel("nightly-2024-01-01"));
-        assert!(!safe_version("1.0;x") && !safe_channel("1.80 x"));
+        assert!(!safe_version("1.0;x") && !safe_channel("1.80 x") && !safe_channel("--force"));
         std::fs::remove_dir_all(d).ok();
     }
 

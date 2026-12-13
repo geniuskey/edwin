@@ -140,9 +140,72 @@ async fn fresh_path() -> Option<OsString> {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn shell_command(cmdline: &str) -> Command {
+#[cfg(windows)]
+const CMD_BUILTINS: &[&str] = &[
+    "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+    "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+    "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+    "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+];
+
+/// cmd.exe looks in the current folder before PATH, so a "git.bat" or
+/// "npm.cmd" planted in a repository would run instead of the real tool. A
+/// bare program name becomes its full path from PATH; paths such as
+/// `.\gradlew.bat` and built-ins stay as written. (Not
+/// NoDefaultCurrentDirectoryInExePath: build scripts inherit it and then
+/// cannot start their own `gradlew` or `make.bat`.)
+#[cfg(windows)]
+fn resolve_program(cmdline: &str, path: Option<&std::ffi::OsStr>) -> String {
+    let (prog, rest) = match cmdline.split_once(' ') {
+        Some((p, r)) => (p, Some(r)),
+        None => (cmdline, None),
+    };
+    if prog.is_empty()
+        || prog.contains(['\\', '/', ':', '"', '%', '&', '|', '<', '>', '(', ')', '^'])
+        || CMD_BUILTINS.iter().any(|b| b.eq_ignore_ascii_case(prog))
+    {
+        return cmdline.to_string();
+    }
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+        .split(';')
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .collect();
+    let has_ext = Path::new(prog).extension().is_some_and(|e| {
+        exts.iter().any(|x| {
+            x.trim_start_matches('.')
+                .eq_ignore_ascii_case(&e.to_string_lossy())
+        })
+    });
+    let Some(path) = path
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+    else {
+        return cmdline.to_string();
+    };
+    let found = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| {
+            if has_ext {
+                Some(dir.join(prog)).filter(|c| c.is_file())
+            } else {
+                exts.iter()
+                    .map(|e| dir.join(format!("{prog}{e}")))
+                    .find(|c| c.is_file())
+            }
+        });
+    match (found, rest) {
+        (Some(f), Some(rest)) => format!("\"{}\" {rest}", f.display()),
+        (Some(f), None) => format!("\"{}\"", f.display()),
+        (None, _) => cmdline.to_string(),
+    }
+}
+
+fn shell_command(cmdline: &str, path: Option<&std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     {
+        let cmdline = resolve_program(cmdline, path);
         let mut cmd = Command::new("cmd.exe");
         // UTF-8 code page so Korean Windows output is readable.
         cmd.raw_arg(format!("/D /S /C \"chcp 65001>nul & {cmdline}\""));
@@ -151,6 +214,7 @@ fn shell_command(cmdline: &str) -> Command {
     }
     #[cfg(not(windows))]
     {
+        let _ = path;
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(cmdline);
         cmd.process_group(0);
@@ -190,8 +254,10 @@ impl ProcessJob {
         use windows_sys::Win32::System::JobObjects::*;
         unsafe {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            // Tools that start helpers with CREATE_BREAKAWAY_FROM_JOB fail without it.
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             if on {
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             }
             SetInformationJobObject(
                 self.0,
@@ -284,6 +350,23 @@ async fn pump(reader: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>)
     }
 }
 
+async fn record(
+    line: String,
+    log: &mut Option<tokio::fs::File>,
+    tail: &mut VecDeque<String>,
+    on_line: &mut impl FnMut(&str),
+) {
+    if let Some(f) = log.as_mut() {
+        let _ = f.write_all(line.as_bytes()).await;
+        let _ = f.write_all(b"\n").await;
+    }
+    on_line(&line);
+    if tail.len() == TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(line);
+}
+
 pub struct RunOptions<'a> {
     pub cwd: Option<&'a Path>,
     pub env: &'a ShellEnv,
@@ -299,19 +382,20 @@ pub async fn run(
     opts: RunOptions<'_>,
     mut on_line: impl FnMut(&str),
 ) -> Result<RunOutput, RunError> {
-    let mut cmd = shell_command(cmdline);
+    let path = opts.env.path();
+    let mut cmd = shell_command(cmdline, path.as_deref());
     if let Some(cwd) = opts.cwd {
         cmd.current_dir(cwd);
     }
-    if let Some(p) = opts.env.path() {
+    if let Some(p) = path {
         cmd.env("PATH", p);
     }
     // No stdin, and no Git credential prompt nobody could answer. (Not CI=1:
     // some builds turn warnings into errors under CI.)
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    // cmd.exe would otherwise run a "git.bat" or "npm.cmd" planted in the
-    // repository before the real tool on PATH.
-    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    // Inherited from a parent shell it breaks repository scripts; see
+    // resolve_program.
+    cmd.env_remove("NoDefaultCurrentDirectoryInExePath");
     // Build servers that outlive the build and keep its output pipes open.
     cmd.env("MSBUILDDISABLENODEREUSE", "1");
     cmd.env("UseSharedCompilation", "false");
@@ -375,15 +459,7 @@ pub async fn run(
         }
         tokio::select! {
             line = rx.recv(), if lines_open => match line {
-                Some(line) => {
-                    if let Some(f) = log.as_mut() {
-                        let _ = f.write_all(line.as_bytes()).await;
-                        let _ = f.write_all(b"\n").await;
-                    }
-                    on_line(&line);
-                    if tail.len() == TAIL_LINES { tail.pop_front(); }
-                    tail.push_back(line);
-                }
+                Some(line) => record(line, &mut log, &mut tail, &mut on_line).await,
                 None => lines_open = false,
             },
             status = child.wait(), if exited.is_none() => {
@@ -402,6 +478,13 @@ pub async fn run(
             }
         }
     };
+    // Lines already read when the drain time ran out still belong to the log.
+    rx.close();
+    while let Ok(line) = rx.try_recv() {
+        record(line, &mut log, &mut tail, &mut on_line).await;
+    }
+    // On Windows the pipe reads run on blocking threads that abort cannot
+    // interrupt; each stays parked until the daemon holding the pipe exits.
     for h in [out, err].into_iter().flatten() {
         h.abort();
     }
@@ -476,6 +559,55 @@ mod tests {
         .unwrap();
         assert_eq!(out.code, Some(3));
         assert!(out.tail.contains("hello") && out.tail.contains("oops"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn programs_resolve_from_path_only() {
+        let resolved = resolve_program("where git", None);
+        assert!(
+            resolved.starts_with('"')
+                && resolved
+                    .to_ascii_lowercase()
+                    .ends_with(r#"\where.exe" git"#)
+        );
+        assert_eq!(resolve_program("echo hi", None), "echo hi");
+        assert_eq!(
+            resolve_program(r".\gradlew.bat build", None),
+            r".\gradlew.bat build"
+        );
+        assert_eq!(
+            resolve_program("no-such-tool-xyz --v", None),
+            "no-such-tool-xyz --v"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn repository_scripts_can_call_their_own_helpers() {
+        let dir = std::env::temp_dir().join(format!("edwin-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("helper.bat"), "@echo from-helper\r\n").unwrap();
+        std::fs::write(dir.join("where.bat"), "@echo planted\r\n").unwrap();
+        std::fs::write(dir.join("outer.cmd"), "@call helper\r\n").unwrap();
+        let env = ShellEnv::new();
+        let cancel = CancellationToken::new();
+        let opts = || RunOptions {
+            cwd: Some(&dir),
+            env: &env,
+            cancel: &cancel,
+            log_path: None,
+            timeout: Some(Duration::from_secs(20)),
+        };
+        let out = run(r".\outer.cmd", opts(), |_| {}).await.unwrap();
+        assert!(
+            out.success() && out.tail.contains("from-helper"),
+            "{}",
+            out.tail
+        );
+        let out = run("where cmd", opts(), |_| {}).await.unwrap();
+        assert!(!out.tail.contains("planted"), "{}", out.tail);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
