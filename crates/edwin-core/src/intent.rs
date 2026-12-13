@@ -79,6 +79,13 @@ static SETUP_WORDS: LazyLock<Regex> = LazyLock::new(|| {
 static STRONG_SETUP_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(빌드|build|컴파일|compile|개발\s*환경|환경\s*(구성|설정|준비))").unwrap()
 });
+/// Web signals no setup word outweighs: an address or a browser action.
+static STRONG_WEB_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(https?://|www\.|(?-u:\b)[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|io|dev|kr|ai|app)(?-u:\b)|로그인|접속|클릭|눌러)",
+    )
+    .unwrap()
+});
 /// Websites and browser work: "사이트", "로그인해서", "example.com".
 static WEB_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -195,7 +202,9 @@ pub fn interpret_with_rules(text: &str) -> Interpretation {
         Intent::ActionsFailures {
             period: period(text),
         }
-    } else if !STRONG_SETUP_WORDS.is_match(text) && WEB_WORDS.is_match(text) {
+    } else if STRONG_WEB_WORDS.is_match(text)
+        || (!STRONG_SETUP_WORDS.is_match(text) && WEB_WORDS.is_match(text))
+    {
         Intent::WebTask
     } else if SETUP_WORDS.is_match(text) {
         Intent::DevSetup {
@@ -301,6 +310,28 @@ mod tests {
             interpret_with_rules("사이트에 로그인해서 예약 준비해줘").intent,
             Intent::WebTask
         );
+    }
+
+    #[test]
+    fn strong_web_signals_beat_setup_words() {
+        for t in [
+            "https://jenkins.corp.com 로그인해서 빌드 눌러줘",
+            "jenkins.corp.com에서 빌드 결과 확인해줘",
+            "젠킨스에 접속해서 빌드 버튼 클릭해줘",
+            "사내 CI 사이트 로그인해서 빌드 환경 설정 바꿔줘",
+        ] {
+            assert_eq!(interpret_with_rules(t).intent, Intent::WebTask, "{t}");
+        }
+        for t in [
+            "웹 프로젝트 빌드 환경 준비해줘",
+            "홈페이지 저장소 빌드할 수 있게 해줘",
+            "브라우저 확장 프로젝트를 빌드해줘",
+        ] {
+            assert!(
+                matches!(interpret_with_rules(t).intent, Intent::DevSetup { .. }),
+                "{t}"
+            );
+        }
     }
 
     #[test]

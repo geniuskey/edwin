@@ -152,6 +152,30 @@ impl Constraint {
         })
     }
 
+    /// global.json `sdk.version` with its `rollForward` policy (default
+    /// latestPatch). SDK patch numbers carry the feature band: 8.0.204 is
+    /// band 8.0.200.
+    pub fn dotnet_sdk(version: &str, roll_forward: Option<&str>) -> Option<Self> {
+        let v = parse_loose(version)?;
+        let (major, minor, patch) = (v.major, v.minor, v.patch);
+        let policy = roll_forward.unwrap_or("latestPatch");
+        let req = match policy.to_ascii_lowercase().as_str() {
+            "disable" => format!("={major}.{minor}.{patch}"),
+            "feature" | "latestfeature" => format!(">={v}, <{major}.{}.0", minor + 1),
+            "minor" | "latestminor" => format!(">={v}, <{}.0.0", major + 1),
+            "major" | "latestmajor" => format!(">={v}"),
+            _ => format!(">={v}, <{major}.{minor}.{}", (patch / 100 + 1) * 100),
+        };
+        let raw = match roll_forward {
+            Some(p) => format!("{} (rollForward {p})", version.trim()),
+            None => version.trim().to_string(),
+        };
+        Some(Self {
+            raw,
+            alternatives: vec![VersionReq::parse(&req).ok()?],
+        })
+    }
+
     /// Combine two constraints on the same tool: both must hold.
     pub fn and(&self, other: &Constraint) -> Constraint {
         let mut alternatives = Vec::new();
@@ -282,5 +306,20 @@ mod tests {
             .unwrap()
             .and(&Constraint::pin("20", false).unwrap());
         assert!(both.matches(&v("20.1.0")) && !both.matches(&v("22.1.0")));
+    }
+
+    #[test]
+    fn dotnet_roll_forward() {
+        let ok = |roll: Option<&str>, have: &str| {
+            Constraint::dotnet_sdk("8.0.100", roll)
+                .unwrap()
+                .matches(&v(have))
+        };
+        assert!(ok(None, "8.0.105") && !ok(None, "8.0.204") && !ok(None, "8.0.99"));
+        assert!(ok(Some("patch"), "8.0.199") && !ok(Some("patch"), "8.0.200"));
+        assert!(ok(Some("latestFeature"), "8.0.204") && !ok(Some("feature"), "8.1.100"));
+        assert!(ok(Some("minor"), "8.1.100") && !ok(Some("latestMinor"), "9.0.100"));
+        assert!(ok(Some("latestMajor"), "9.0.100") && !ok(Some("major"), "7.0.400"));
+        assert!(ok(Some("disable"), "8.0.100") && !ok(Some("disable"), "8.0.101"));
     }
 }

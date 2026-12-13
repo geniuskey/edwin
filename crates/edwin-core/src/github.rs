@@ -47,6 +47,7 @@ struct RunsPage {
 
 #[derive(Debug, Deserialize)]
 struct Run {
+    id: u64,
     name: Option<String>,
     display_title: Option<String>,
     head_branch: Option<String>,
@@ -59,11 +60,22 @@ struct Run {
 
 pub enum RepoRuns {
     Runs(Vec<FailedRun>),
-    /// Actions disabled or the token may not read them.
-    Skipped,
+    /// Actions disabled or the token may not read them, with GitHub's reason.
+    Skipped(Option<String>),
 }
 
+/// Queried one by one: `status` also takes conclusions, and filtering all
+/// completed runs would hit the API's 1000-result cap on busy repositories.
 const FAILED_CONCLUSIONS: [&str; 3] = ["failure", "timed_out", "startup_failure"];
+
+/// The "message" of a GitHub error body ("Resource protected by
+/// organization SAML enforcement..."), or the body itself.
+fn api_message(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("message")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| body.trim().to_string())
+}
 
 /// Longest `retry-after` worth waiting for once before giving up.
 const MAX_RETRY_WAIT: u64 = 60;
@@ -142,9 +154,10 @@ impl Client {
             let h = resp.headers().clone();
             let retry_after = header(&h, "retry-after").and_then(|s| s.trim().parse::<u64>().ok());
             let body = resp.text().await.unwrap_or_default();
+            let primary = header(&h, "x-ratelimit-remaining") == Some("0");
             let limited = status == 429
                 || retry_after.is_some()
-                || header(&h, "x-ratelimit-remaining") == Some("0")
+                || primary
                 || body.to_ascii_lowercase().contains("secondary rate limit");
             if !limited {
                 return Err(GhError::Http(status, body));
@@ -154,11 +167,13 @@ impl Client {
                     retried = true;
                     tokio::time::sleep(Duration::from_secs(secs.max(1))).await;
                 }
-                Some(secs) => {
+                None if primary => return Err(GhError::RateLimited(reset_time(&h))),
+                // Secondary limits without retry-after: at least a minute.
+                wait => {
+                    let secs = wait.unwrap_or(MAX_RETRY_WAIT);
                     let at = Local::now() + chrono::Duration::seconds(secs as i64);
                     return Err(GhError::RateLimited(at.format("%H:%M").to_string()));
                 }
-                None => return Err(GhError::RateLimited(reset_time(&h))),
             }
         }
     }
@@ -219,59 +234,62 @@ impl Client {
             Some(u) => format!("{}..{}", fmt(since), fmt(u)),
             None => format!(">={}", fmt(since)),
         };
-        let mut url = Some(
-            reqwest::Url::parse_with_params(
-                &format!("{}/repos/{repo}/actions/runs", self.api),
-                &[
-                    ("status", "completed"),
-                    ("per_page", "100"),
-                    ("exclude_pull_requests", "true"),
-                    ("created", &created),
-                ],
-            )
-            .map_err(|e| GhError::Network(e.to_string()))?
-            .to_string(),
-        );
-        let mut runs = Vec::new();
-        while let Some(u) = url.take() {
-            let resp = match self.get(&u).await {
-                Err(GhError::Http(403, _)) => return Ok(RepoRuns::Skipped),
-                r => r?,
-            };
-            let status = resp.status().as_u16();
-            if status == 404 || status == 409 {
-                return Ok(RepoRuns::Skipped);
-            }
-            if !resp.status().is_success() {
-                return Err(GhError::Http(status, resp.text().await.unwrap_or_default()));
-            }
-            url = next_link(resp.headers());
-            let page: RunsPage = resp
-                .json()
-                .await
-                .map_err(|e| GhError::Network(e.to_string()))?;
-            runs.extend(
-                page.workflow_runs
-                    .into_iter()
-                    .filter(|r| {
-                        r.conclusion
-                            .as_deref()
-                            .is_some_and(|c| FAILED_CONCLUSIONS.contains(&c))
-                    })
-                    .map(|r| FailedRun {
-                        repo: repo.to_string(),
-                        workflow: r.name.unwrap_or_else(|| "(이름 없음)".into()),
-                        title: r.display_title.unwrap_or_default(),
-                        branch: r.head_branch,
-                        event: r.event,
-                        conclusion: r.conclusion.unwrap_or_else(|| "failure".into()),
-                        run_number: r.run_number,
-                        created_at: r.created_at.with_timezone(&Local),
-                        url: r.html_url,
-                    }),
+        let mut runs: Vec<Run> = Vec::new();
+        for conclusion in FAILED_CONCLUSIONS {
+            let mut url = Some(
+                reqwest::Url::parse_with_params(
+                    &format!("{}/repos/{repo}/actions/runs", self.api),
+                    &[
+                        ("status", conclusion),
+                        ("per_page", "100"),
+                        ("exclude_pull_requests", "true"),
+                        ("created", &created),
+                    ],
+                )
+                .map_err(|e| GhError::Network(e.to_string()))?
+                .to_string(),
             );
+            while let Some(u) = url.take() {
+                let resp = match self.get(&u).await {
+                    Err(GhError::Http(403, body)) => {
+                        return Ok(RepoRuns::Skipped(Some(api_message(&body))));
+                    }
+                    r => r?,
+                };
+                let status = resp.status().as_u16();
+                if status == 404 || status == 409 {
+                    return Ok(RepoRuns::Skipped(None));
+                }
+                if !resp.status().is_success() {
+                    return Err(GhError::Http(status, resp.text().await.unwrap_or_default()));
+                }
+                url = next_link(resp.headers());
+                let page: RunsPage = resp
+                    .json()
+                    .await
+                    .map_err(|e| GhError::Network(e.to_string()))?;
+                for r in page.workflow_runs {
+                    if !runs.iter().any(|x| x.id == r.id) {
+                        runs.push(r);
+                    }
+                }
+            }
         }
-        Ok(RepoRuns::Runs(runs))
+        Ok(RepoRuns::Runs(
+            runs.into_iter()
+                .map(|r| FailedRun {
+                    repo: repo.to_string(),
+                    workflow: r.name.unwrap_or_else(|| "(이름 없음)".into()),
+                    title: r.display_title.unwrap_or_default(),
+                    branch: r.head_branch,
+                    event: r.event,
+                    conclusion: r.conclusion.unwrap_or_else(|| "failure".into()),
+                    run_number: r.run_number,
+                    created_at: r.created_at.with_timezone(&Local),
+                    url: r.html_url,
+                })
+                .collect(),
+        ))
     }
 
     /// Failed runs across `repos`, a few requests at a time. `progress` gets
@@ -299,7 +317,11 @@ impl Client {
             done += 1;
             match res {
                 Ok(RepoRuns::Runs(r)) => failures.extend(r),
-                Ok(RepoRuns::Skipped) => skipped.push(name),
+                Ok(RepoRuns::Skipped(None)) => skipped.push(name),
+                Ok(RepoRuns::Skipped(Some(why))) => {
+                    let why: String = why.chars().take(120).collect();
+                    skipped.push(format!("{name} ({why})"));
+                }
                 Err(e @ (GhError::Unauthorized | GhError::RateLimited(_))) => return Err(e),
                 Err(e) => {
                     let why: String = e.to_string().chars().take(120).collect();
@@ -340,6 +362,17 @@ mod tests {
             next_link(&h).as_deref(),
             Some("https://api.github.com/user/repos?page=2")
         );
+    }
+
+    #[test]
+    fn error_messages() {
+        assert_eq!(
+            api_message(
+                r#"{"message":"Resource protected by organization SAML enforcement.","documentation_url":"x"}"#
+            ),
+            "Resource protected by organization SAML enforcement."
+        );
+        assert_eq!(api_message(" Forbidden \n"), "Forbidden");
     }
 
     #[test]

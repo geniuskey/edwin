@@ -246,26 +246,43 @@ fn npm_global(pkg: &str, pin: Option<&str>) -> String {
     }
 }
 
-/// Yarn 2+ is not published as the npm "yarn" package (that is 1.x).
+/// Yarn 2+ is not published as the npm "yarn" package (that is 1.x). On
+/// Windows the corepack bundled in Program Files comes first on PATH and
+/// cannot write its shims there, so the npm-installed one is called by path
+/// and writes only the yarn shims into the npm folder. Yarn 1.x overwrites
+/// such shims with --force.
 fn yarn_commands(pin: Option<&str>) -> Vec<String> {
     match pin {
-        Some(v) if parse_loose(v).is_some_and(|v| v.major >= 2) => vec![
-            "npm install -g corepack".into(),
-            "corepack enable".into(),
-            format!("corepack prepare yarn@{v} --activate"),
-        ],
-        _ => vec![npm_global("yarn", pin)],
+        Some(v) if parse_loose(v).is_some_and(|v| v.major >= 2) => {
+            let (corepack, enable) = if cfg!(windows) {
+                (
+                    r#""%APPDATA%\npm\corepack.cmd""#,
+                    r#"enable yarn --install-directory "%APPDATA%\npm""#,
+                )
+            } else {
+                ("corepack", "enable yarn")
+            };
+            vec![
+                "npm install -g corepack".into(),
+                format!("{corepack} {enable}"),
+                format!("{corepack} prepare yarn@{v} --activate"),
+            ]
+        }
+        _ => vec![format!("{} --force", npm_global("yarn", pin))],
     }
 }
 
 /// Major lines winget's "OpenJS.NodeJS.LTS" may install.
 const NODE_LTS_MAJORS: [u64; 2] = [24, 26];
 
+/// winget installs the newest release of an LTS line, so a constraint fits
+/// when the top of every candidate line satisfies it (">=24.11" does, "^24"
+/// does not once 26 is LTS).
 fn node_lts_fits(c: Option<&Constraint>) -> bool {
     c.is_none_or(|c| {
         NODE_LTS_MAJORS
             .iter()
-            .all(|&m| c.matches(&Version::new(m, 0, 0)) && c.matches(&Version::new(m, 99, 0)))
+            .all(|&m| c.matches(&Version::new(m, 999, 999)))
     })
 }
 
@@ -451,14 +468,25 @@ mod tests {
         assert!(node_lts_fits(None));
         assert!(node_lts_fits(Constraint::npm(">=18").as_ref()));
         assert!(!node_lts_fits(Constraint::pin("20.11.0", false).as_ref()));
+        assert!(node_lts_fits(Constraint::npm(">=24.11").as_ref()));
+        assert!(!node_lts_fits(Constraint::npm("^24.11").as_ref()));
+        assert!(!node_lts_fits(Constraint::npm(">=18 <24.5").as_ref()));
         assert_eq!(
             yarn_commands(Some("1.22.19")),
-            ["npm install -g yarn@1.22.19"]
+            ["npm install -g yarn@1.22.19 --force"]
         );
-        assert_eq!(
-            yarn_commands(Some("4.1.0")).last().unwrap(),
-            "corepack prepare yarn@4.1.0 --activate"
+        let berry = yarn_commands(Some("4.1.0"));
+        assert!(
+            berry[1].contains("enable yarn") && berry[2].ends_with("prepare yarn@4.1.0 --activate")
         );
+        if cfg!(windows) {
+            assert!(
+                berry[1..]
+                    .iter()
+                    .all(|c| c.starts_with(r#""%APPDATA%\npm\corepack.cmd" "#))
+            );
+            assert!(berry[1].ends_with(r#"--install-directory "%APPDATA%\npm""#));
+        }
         assert_eq!(
             installed_versions(Tool::DotNet, "6.0.400 [C:\\sdk]\n8.0.204 [C:\\sdk]").len(),
             2

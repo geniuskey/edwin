@@ -544,18 +544,22 @@ mod tests {
 
     #[test]
     fn any_installed_dotnet_sdk_satisfies() {
-        let r = Requirement {
-            tool: Tool::DotNet,
-            constraint: crate::version::Constraint::pin("8.0.100", false),
-            sources: vec!["global.json".into()],
-            pin: None,
+        let check = |version: &str| {
+            let r = Requirement {
+                tool: Tool::DotNet,
+                constraint: crate::version::Constraint::dotnet_sdk(version, None),
+                sources: vec!["global.json".into()],
+                pin: None,
+            };
+            let found = Found::Present {
+                version: Some(semver::Version::new(9, 0, 100)),
+                raw: "8.0.204 [C:\\sdk]\n9.0.100 [C:\\sdk]".into(),
+            };
+            row(&r, found)
         };
-        let found = Found::Present {
-            version: Some(semver::Version::new(9, 0, 100)),
-            raw: "8.0.204 [C:\\sdk]\n9.0.100 [C:\\sdk]".into(),
-        };
-        let row = row(&r, found);
-        assert!(matches!(row.state, ToolState::Ok));
-        assert_eq!(row.found.as_deref(), Some("8.0.204"));
+        let ok = check("8.0.200");
+        assert!(matches!(ok.state, ToolState::Ok));
+        assert_eq!(ok.found.as_deref(), Some("8.0.204"));
+        assert!(matches!(check("8.0.100").state, ToolState::Outdated));
     }
 }
