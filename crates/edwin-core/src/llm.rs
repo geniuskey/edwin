@@ -1,9 +1,9 @@
 //! LLM access through any OpenAI-compatible Chat Completions API (OpenAI,
 //! Azure OpenAI, company gateways, vLLM, Ollama, LM Studio...).
 
-use crate::guide::Guide;
 use crate::intent::{Intent, Interpretation};
 use crate::period::Period;
+use crate::skill::Skill;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -259,16 +259,17 @@ Tasks:
   When no period is named, use this_week.
 - web_task: do something on websites in a web browser: open or sign in to a site, look things up and \
   summarize them, fill in forms, click through pages, post, book, order. Edwin drives a browser for these.
-- guide: the user wants to learn how to do something themselves, step by step (\"…하는 법 알려줘\", \"가이드\", \
-  \"어떻게 해?\", \"튜토리얼\"), and one of the guides listed below covers it. Set guide_id to its id. When they \
+- skill: one of the skills listed below covers the request; set skill to its name. Prefer a skill over the \
+  general tasks above when it fits. A skill of kind guide teaches the user to do something themselves, step by \
+  step (\"…하는 법 알려줘\", \"가이드\", \"어떻게 해?\", \"튜토리얼\"): choose it only when they want to learn. When they \
   want Edwin to do it for them instead, use web_task.
 - unsupported: anything else.
 
-For fields that do not apply to the chosen task, use null for repo_hint, last_days and guide_id and this_week \
+For fields that do not apply to the chosen task, use null for repo_hint, last_days and skill and this_week \
 for period.
 
 Reply with only a JSON object: {\"intent\": ..., \"repo_hint\": ..., \"period\": ..., \"last_days\": ..., \
-\"guide_id\": ...}";
+\"skill\": ...}";
 
 #[derive(Deserialize)]
 struct Routed {
@@ -280,22 +281,33 @@ struct Routed {
     #[serde(default)]
     last_days: Option<u32>,
     #[serde(default)]
-    guide_id: Option<String>,
+    skill: Option<String>,
 }
 
 fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "intent": {"type": "string", "enum": ["dev_setup", "actions_failures", "web_task", "guide", "unsupported"]},
+            "intent": {"type": "string", "enum": ["dev_setup", "actions_failures", "web_task", "skill", "unsupported"]},
             "repo_hint": {"type": ["string", "null"]},
             "period": {"type": "string", "enum": ["today", "yesterday", "this_week", "last_week", "this_month", "last_days"]},
             "last_days": {"type": ["integer", "null"]},
-            "guide_id": {"type": ["string", "null"]}
+            "skill": {"type": ["string", "null"]}
         },
-        "required": ["intent", "repo_hint", "period", "last_days", "guide_id"],
+        "required": ["intent", "repo_hint", "period", "last_days", "skill"],
         "additionalProperties": false
     })
+}
+
+/// "- name (kind): title — description Examples: …"
+fn skill_line(s: &Skill) -> String {
+    let kind = if s.is_guide() { "guide" } else { "agent" };
+    let mut line = format!("- {} ({kind}): {} — {}", s.name, s.title(), s.description);
+    if !s.meta.examples.is_empty() {
+        line.push_str(&format!(" Examples: {}", s.meta.examples.join(" / ")));
+    }
+    line.push('\n');
+    line
 }
 
 /// The first JSON object in a reply (tolerates ```json fences and prose).
@@ -309,13 +321,13 @@ pub async fn interpret(
     http: &reqwest::Client,
     cfg: &LlmConfig,
     text: &str,
-    guides: &[&Guide],
+    skills: &[&Skill],
 ) -> anyhow::Result<Interpretation> {
     let mut system = ROUTER.to_string();
-    if !guides.is_empty() {
-        system.push_str("\n\nGuides:\n");
-        for g in guides {
-            system.push_str(&format!("- {}: {} — {}\n", g.id, g.title, g.summary));
+    if !skills.is_empty() {
+        system.push_str("\n\nSkills:\n");
+        for s in skills {
+            system.push_str(&skill_line(s));
         }
     }
     let messages = json!([
@@ -346,17 +358,18 @@ pub async fn interpret(
     let routed: Routed =
         serde_json::from_str(json_text).map_err(|e| anyhow::anyhow!("응답 해석 실패: {e}"))?;
     Ok(Interpretation {
-        intent: to_intent(routed, guides),
+        intent: to_intent(routed, skills),
         by: "llm",
     })
 }
 
-fn to_intent(r: Routed, guides: &[&Guide]) -> Intent {
+fn to_intent(r: Routed, skills: &[&Skill]) -> Intent {
     match r.intent.as_str() {
-        "guide" => match guides.iter().find(|g| Some(&g.id) == r.guide_id.as_ref()) {
-            Some(g) => Intent::Guide {
-                id: g.id.clone(),
-                title: g.title.clone(),
+        "skill" | "guide" => match skills.iter().find(|s| Some(&s.name) == r.skill.as_ref()) {
+            Some(s) => Intent::Skill {
+                name: s.name.clone(),
+                title: s.title().to_string(),
+                guide: s.is_guide(),
             },
             None => Intent::Unsupported,
         },
@@ -487,5 +500,21 @@ mod tests {
                 period: Period::LastDays(3)
             }
         );
+        let (skills, _) = crate::skill::catalog(&Default::default());
+        let refs: Vec<_> = skills.iter().collect();
+        let route = |j: &str| to_intent(serde_json::from_str(j).unwrap(), &refs);
+        assert_eq!(
+            route(r#"{"intent":"skill","skill":"github-pages"}"#),
+            Intent::Skill {
+                name: "github-pages".into(),
+                title: "GitHub Pages로 웹사이트 게시하기".into(),
+                guide: true
+            }
+        );
+        assert_eq!(
+            route(r#"{"intent":"skill","skill":"nope"}"#),
+            Intent::Unsupported
+        );
+        assert!(skill_line(&skills[0]).contains("(guide)"));
     }
 }

@@ -20,6 +20,7 @@ pub mod requirements;
 pub mod settings;
 mod setup_job;
 pub mod shell;
+pub mod skill;
 pub mod tools;
 pub mod version;
 

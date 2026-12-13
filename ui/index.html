@@ -32,8 +32,8 @@
           <button class="chip" data-example="Hacker News 첫 페이지에서 인기 글 5개를 골라 한 줄씩 요약해줘.">Hacker News 첫 페이지에서 인기 글 5개를 골라 한 줄씩 요약해줘.</button>
           <button class="chip" data-example="GitHub에 저장소 만드는 법 알려줘">GitHub에 저장소 만드는 법 알려줘</button>
           <div class="quests-head">
-            <p class="muted">단계별 가이드 — 실제 화면 위에서 한 단계씩 따라 해요</p>
-            <button id="open-guides-dir" class="link" title="이 폴더에 *.json 가이드를 넣으면 목록에 추가됩니다">가이드 폴더</button>
+            <p class="muted">스킬 — 가이드는 실제 화면 위에서 한 단계씩 따라 해요</p>
+            <button id="open-skills-dir" class="link" title="이 폴더에 SKILL.md가 든 스킬 폴더를 넣으면 목록에 추가됩니다">스킬 폴더</button>
           </div>
           <div id="quests" class="quests"></div>
           <p id="guide-errors" class="hint error" hidden></p>
@@ -65,6 +65,17 @@
             <label for="scan-roots">저장소를 찾을 폴더 (한 줄에 하나)</label>
             <textarea id="scan-roots" rows="3" placeholder="D:\work&#10;C:\Users\me\source\repos"></textarea>
             <p class="hint">여기에 적은 폴더를 먼저 찾고, 이어서 source\repos, git, dev, projects 같은 흔한 폴더를 찾습니다.</p>
+          </div>
+
+          <h3>스킬</h3>
+          <div class="field">
+            <label for="skill-dirs">팀 스킬 폴더 (한 줄에 하나)</label>
+            <textarea id="skill-dirs" rows="2" placeholder="\\fileserver\edwin-skills&#10;D:\work\edwin-skills"></textarea>
+            <p class="hint">공유 폴더나 동기화한 저장소를 적습니다. 같은 이름이면 내장 &lt; 팀 &lt; 개인(스킬 폴더) 순으로 뒤의 것을 씁니다.</p>
+          </div>
+          <div class="field">
+            <label for="disabled-skills">끌 스킬 이름 (한 줄에 하나)</label>
+            <textarea id="disabled-skills" rows="2" placeholder="github-pages"></textarea>
           </div>
 
           <h3>GitHub 계정</h3>

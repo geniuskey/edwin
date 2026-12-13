@@ -22,10 +22,12 @@ pub enum Intent {
     },
     /// Do something on websites in Edwin's browser; the request is the goal.
     WebTask,
-    /// Teach the user step by step on the real site (a guided tour).
-    Guide {
-        id: String,
+    /// Run a skill: a guided tour when `guide`, otherwise the LLM with the
+    /// skill's instructions.
+    Skill {
+        name: String,
         title: String,
+        guide: bool,
     },
     Unsupported,
 }
@@ -45,9 +47,10 @@ impl Intent {
                 period.label()
             ),
             Self::WebTask => "Edwin 전용 브라우저에서 요청한 웹 작업을 합니다".into(),
-            Self::Guide { title, .. } => {
-                format!("Edwin 브라우저에서 ‘{title}’ 가이드를 한 단계씩 안내합니다")
-            }
+            Self::Skill {
+                title, guide: true, ..
+            } => format!("Edwin 브라우저에서 ‘{title}’ 가이드를 한 단계씩 안내합니다"),
+            Self::Skill { title, .. } => format!("‘{title}’ 스킬로 요청한 작업을 합니다"),
             Self::Unsupported => "지원하지 않는 요청".into(),
         }
     }
@@ -56,7 +59,7 @@ impl Intent {
 #[derive(Debug, Clone)]
 pub struct Interpretation {
     pub intent: Intent,
-    /// "rules" or "claude".
+    /// "rules" or "llm".
     pub by: &'static str,
 }
 

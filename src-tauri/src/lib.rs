@@ -258,24 +258,25 @@ async fn submit_request(state: tauri::State<'_, AppState>, text: String) -> Resu
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GuideList {
-    guides: Vec<edwin_core::guide::GuideInfo>,
-    /// Guide files that could not be read.
+struct SkillList {
+    skills: Vec<edwin_core::skill::SkillInfo>,
+    /// Skills that could not be loaded.
     errors: Vec<String>,
+    /// The personal skills folder.
     dir: Option<String>,
 }
 
 #[tauri::command]
-fn list_guides(state: tauri::State<'_, AppState>) -> GuideList {
+fn list_skills(state: tauri::State<'_, AppState>) -> SkillList {
     let ctx = state.jobs.context();
-    if let Some(d) = &ctx.guides_dir {
+    if let Some(d) = &ctx.skills_dir {
         let _ = std::fs::create_dir_all(d);
     }
-    let (guides, errors) = edwin_core::guide::catalog(ctx.guides_dir.as_deref());
-    GuideList {
-        guides: guides.iter().map(|(g, b)| g.info(*b)).collect(),
+    let (skills, errors) = ctx.skill_catalog();
+    SkillList {
+        skills: skills.iter().map(|s| s.info()).collect(),
         errors,
-        dir: ctx.guides_dir.as_ref().map(|d| d.display().to_string()),
+        dir: ctx.skills_dir.as_ref().map(|d| d.display().to_string()),
     }
 }
 
@@ -636,6 +637,7 @@ pub fn run() {
                     log_dir,
                 )
                 .with_browser_profile(browser_profile)
+                .with_skills_dir(config_dir.join("skills"))
                 .with_guides_dir(config_dir.join("guides")),
             );
             let jobs = JobManager::new(
@@ -711,7 +713,7 @@ pub fn run() {
             submit_request,
             launcher_search,
             launcher_open,
-            list_guides,
+            list_skills,
             start_guide,
             list_jobs,
             respond,

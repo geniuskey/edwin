@@ -1,12 +1,4 @@
 {
-  "id": "github-new-repo",
-  "title": "GitHub 저장소 만들기",
-  "summary": "새 저장소(repository)를 만들고 README로 첫 화면을 꾸며요.",
-  "site": "github.com",
-  "match": [
-    "저장소|레포|리포|repo",
-    "만들|만드|생성|새로|create|new"
-  ],
   "start": "https://github.com/",
   "capture": [
     {

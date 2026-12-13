@@ -42,9 +42,15 @@ Edwin은 Windows 어디에서든 단축키로 불러, 자연어로 웹 작업과
 - 게임 튜토리얼처럼 실제 사이트 위에서 한 단계씩 안내합니다. Edwin 브라우저를 열고, 눌러야 할 곳을 노란 테두리로 강조하고, 말풍선으로 설명합니다. 사용자가 직접 해 보면 조건(주소 이동, 입력, 스위치 켜기, 문구 표시)을 확인해 다음 단계로 넘어가고, 설명만 있는 단계는 ‘다음’을 누릅니다. 말풍선은 머리글을 끌어 옮길 수 있습니다(두 번 누르면 제자리). 이전·건너뛰기·접기·끝내기를 할 수 있고, 다른 페이지에 있으면 ‘그 페이지로 이동’을 제안합니다.
 - Edwin은 클릭이나 입력을 대신하지 않습니다. 진행 상황은 입력창의 작업 단계 목록에도 표시됩니다.
 - 기본 가이드: GitHub 저장소 만들기, GitHub Pages로 웹사이트 게시하기, GitHub Actions 첫 워크플로 만들기.
-- 가이드는 JSON 데이터입니다(`crates/edwin-core/src/guide/*.json` 참고). 설정 폴더의 `guides` 폴더(입력창의 ‘가이드 폴더’)에 `*.json`을 넣으면 목록에 추가되고, 같은 `id`면 기본 가이드를 대신합니다. 사내 사이트 가이드도 같은 방식으로 만듭니다.
-  - 가이드: `id`, `title`, `summary`, `site`, `start`(첫 페이지), `match`(요청에 모두 맞아야 하는 정규식), `capture`(페이지에서 읽어 `{이름}`으로 쓸 값: `selector`+`attr`, 또는 URL 정규식의 이름 있는 그룹), `steps`.
+- 가이드는 `kind: guide` 스킬입니다(아래 ‘스킬’). 단계는 스킬 폴더의 `guide.json`에 적습니다(`crates/edwin-core/src/skill/builtin/*/guide.json` 참고). 예전 방식대로 설정 폴더의 `guides` 폴더에 넣은 `*.json`(`id`, `title`, `summary`, `match` 포함)도 계속 읽습니다.
+  - `guide.json`: `start`(첫 페이지), `capture`(페이지에서 읽어 `{이름}`으로 쓸 값: `selector`+`attr`, 또는 URL 정규식의 이름 있는 그룹), `steps`.
   - 단계: `title`, `body`(`**굵게**`, `` `코드` ``, `- ` 목록), `tip`, `code`(복사 버튼), `page`(진행할 URL 정규식), `goto`(이동할 주소), `target`(강조할 요소: `selector`와 `text`, 배열이면 차례로 시도), `done`·`skip`(조건: `url`, `exists`, `filled`, `checked`, `present`, `text`, `any`, `not`).
+
+**스킬**: 사내 포털 조회 같은 작업을 코드 없이 추가합니다.
+
+- 스킬은 `SKILL.md`(Agent Skills 형식 + `edwin:` 블록)가 든 폴더입니다. 입력창의 ‘스킬 폴더’(개인)나 설정의 ‘팀 스킬 폴더’(공유 폴더, 동기화한 저장소)에 넣으면 목록에 추가되고, 같은 이름이면 내장 < 팀 < 개인 순으로 대신합니다.
+- `match` 규칙이 맞거나 LLM이 고르면 그 스킬의 지시대로 웹 작업을 합니다. 기본은 읽기 전용이라 결과가 남는 동작을 하지 않고, `sites`에 적은 사이트로만 이동합니다. 승인 게이트와 비밀번호 차단 같은 Edwin의 규칙은 스킬이 바꿀 수 없습니다.
+- 작성 규칙: [docs/skills.md](docs/skills.md).
 
 ### 계정과 키
 
@@ -88,8 +94,9 @@ crates/edwin-core/   작업 엔진 (Tauri와 무관, 단독 테스트 가능)
   browser/           브라우저 실행기: DevTools 프로토콜 클라이언트, 도구 세트 동작,
                      페이지 읽기(page.js), 키 입력, 함수 도구 정의(tools.rs),
                      확인이 필요한 동작 판별
-  browser_job.rs     웹 작업 (LLM 에이전트 루프, 확인 게이트)
-  guide/             단계별 가이드: 정의(JSON)와 페이지 오버레이(overlay.js)
+  browser_job.rs     웹 작업 (LLM 에이전트 루프, 확인 게이트, 스킬 규칙)
+  skill/             스킬: SKILL.md 읽기·검증, 폴더 우선순위, 규칙 선택, 내장 스킬(builtin/)
+  guide/             단계별 가이드: 형식과 페이지 오버레이(overlay.js)
   guide_job.rs       가이드 진행 (단계 확인, 이동, 완료 판정)
 src-tauri/           트레이, 전역 단축키, 입력창, 알림, 명령
 ui/                  입력창 화면

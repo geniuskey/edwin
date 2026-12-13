@@ -3,10 +3,11 @@
 //! (sending, posting, buying, submitting) wait for the user's confirmation,
 //! checked here before each call.
 
-use crate::browser::{Browser, describe_call, tools};
+use crate::browser::{Browser, Preview, describe_call, tools};
 use crate::jobs::{JobCtx, JobError, JobResultT};
 use crate::llm::{self, ApiError, LlmConfig};
 use crate::model::*;
+use crate::skill::Skill;
 use chrono::Local;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -68,7 +69,7 @@ struct ActionResult {
     ok: bool,
 }
 
-pub async fn run(jc: &JobCtx, goal: &str) -> JobResultT<String> {
+pub async fn run(jc: &JobCtx, goal: &str, skill: Option<&Skill>) -> JobResultT<String> {
     jc.start_step("llm", "LLM API 설정 확인", StepKind::Read);
     let mut cfg = loop {
         match jc.ctx().llm() {
@@ -141,7 +142,7 @@ pub async fn run(jc: &JobCtx, goal: &str) -> JobResultT<String> {
         note_seq: 0,
         call_seq: 0,
     };
-    let outcome = agent_loop(jc, browser, &mut cfg, goal, &mut run).await;
+    let outcome = agent_loop(jc, browser, &mut cfg, goal, skill, &mut run).await;
     run.report.sites = run.sites.iter().cloned().collect();
     let url = browser.current_url();
     run.report.final_url = (!url.is_empty() && url != "about:blank").then_some(url);
@@ -155,17 +156,21 @@ async fn agent_loop(
     browser: &mut Browser,
     cfg: &mut LlmConfig,
     goal: &str,
+    skill: Option<&Skill>,
     run: &mut Run,
 ) -> JobResultT<String> {
     let now = Local::now();
     let mut messages: Vec<Value> = vec![
-        json!({"role": "system", "content": SYSTEM}),
+        json!({"role": "system", "content": system_prompt(skill)}),
         json!({
             "role": "user",
             "content": format!("{goal}\n\n(Edwin: 지금은 {}입니다.)", now.format("%Y-%m-%d %H:%M (%Z)")),
         }),
     ];
-    let tool_defs = tools::definitions(cfg.vision);
+    let mut tool_defs = tools::definitions(cfg.vision);
+    if skill.is_some_and(|s| !s.references.is_empty()) {
+        tool_defs.push(read_skill_file_tool());
+    }
     let tool_names: BTreeSet<String> = tool_defs
         .iter()
         .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
@@ -322,12 +327,22 @@ async fn agent_loop(
                 messages.push(reply(text));
                 continue;
             }
+            if name == READ_SKILL_FILE
+                && let Some(s) = skill
+            {
+                let text = match s.read_reference(args["path"].as_str().unwrap_or_default()) {
+                    Ok(t) => truncate(t),
+                    Err(e) => format!("Error: {e}"),
+                };
+                messages.push(reply(text));
+                continue;
+            }
             if !tool_names.contains(&name) {
                 messages.push(reply(format!("Error: there is no tool named {name}.")));
                 halted = true;
                 continue;
             }
-            let r = browser_action(jc, browser, &name, &args, run).await?;
+            let r = browser_action(jc, browser, &name, &args, skill, run).await?;
             messages.push(reply(r.text));
             images.extend(r.images);
             halted = !r.ok;
@@ -363,9 +378,10 @@ async fn browser_action(
     browser: &mut Browser,
     name: &str,
     input: &Value,
+    skill: Option<&Skill>,
     run: &mut Run,
 ) -> JobResultT<ActionResult> {
-    let preview = browser.preview(name, input).await;
+    let mut preview = browser.preview(name, input).await;
     run.action_seq += 1;
     let step_id = format!("act-{}", run.action_seq);
     let kind = if preview.consequential {
@@ -382,47 +398,64 @@ async fn browser_action(
     step.detail = (!preview.host.is_empty()).then(|| preview.host.clone());
     jc.add_step(step);
 
-    if preview.consequential && !run.allowed_sites.contains(&preview.host) {
-        jc.step(&step_id, |s| s.detail = Some("확인 대기".into()));
-        let answer = jc
-            .ask(Prompt::ConfirmAction {
-                message: format!(
-                    "{}에서 이 동작을 실행할까요?",
-                    if preview.host.is_empty() {
-                        "현재 페이지"
-                    } else {
-                        &preview.host
-                    }
-                ),
-                action: title.clone(),
-                site: preview.host.clone(),
-                url: preview.url.clone(),
-            })
-            .await?;
-        match answer {
-            Response::ConfirmAction {
-                approved: true,
-                allow_site,
-            } => {
-                if allow_site && !preview.host.is_empty() {
-                    run.allowed_sites.insert(preview.host.clone());
-                }
-                let note = if allow_site {
-                    "승인됨 · 이 사이트는 이번 작업 동안 허용"
-                } else {
-                    "승인됨"
-                };
-                jc.step(&step_id, |s| s.detail = Some(note.into()));
-            }
-            _ => {
-                jc.end_step(&step_id, StepStatus::Skipped, "사용자가 거절함");
-                return Ok(ActionResult {
-                    text: format!(
-                        "The user declined this action ({title}), so it was not performed. Do not retry it or reach the same result another way; continue without it or finish and report what was not done."
+    let changes = preview.consequential;
+    match gate(name, input, &mut preview, skill, &run.allowed_sites) {
+        Gate::Run => {}
+        Gate::Refuse(text) => {
+            jc.end_step(&step_id, StepStatus::Skipped, "스킬 규칙으로 막음");
+            return Ok(ActionResult {
+                text,
+                images: vec![],
+                ok: false,
+            });
+        }
+        Gate::Confirm { remember } => {
+            jc.step(&step_id, |s| {
+                s.kind = StepKind::Change;
+                s.detail = Some("확인 대기".into());
+            });
+            let answer = jc
+                .ask(Prompt::ConfirmAction {
+                    message: format!(
+                        "{}에서 이 동작을 실행할까요?",
+                        if preview.host.is_empty() {
+                            "현재 페이지"
+                        } else {
+                            &preview.host
+                        }
                     ),
-                    images: vec![],
-                    ok: false,
-                });
+                    action: title.clone(),
+                    site: preview.host.clone(),
+                    url: preview.url.clone(),
+                    remember,
+                })
+                .await?;
+            match answer {
+                Response::ConfirmAction {
+                    approved: true,
+                    allow_site,
+                } => {
+                    let allow_site = allow_site && remember && !preview.host.is_empty();
+                    if allow_site {
+                        run.allowed_sites.insert(preview.host.clone());
+                    }
+                    let note = if allow_site {
+                        "승인됨 · 이 사이트는 이번 작업 동안 허용"
+                    } else {
+                        "승인됨"
+                    };
+                    jc.step(&step_id, |s| s.detail = Some(note.into()));
+                }
+                _ => {
+                    jc.end_step(&step_id, StepStatus::Skipped, "사용자가 거절함");
+                    return Ok(ActionResult {
+                        text: format!(
+                            "The user declined this action ({title}), so it was not performed. Do not retry it or reach the same result another way; continue without it or finish and report what was not done."
+                        ),
+                        images: vec![],
+                        ok: false,
+                    });
+                }
             }
         }
     }
@@ -450,7 +483,7 @@ async fn browser_action(
         });
     }
     jc.end_step(&step_id, StepStatus::Done, "");
-    if preview.consequential {
+    if changes {
         jc.applied(
             if preview.host.is_empty() {
                 "웹".to_string()
@@ -465,6 +498,144 @@ async fn browser_action(
         images,
         ok: true,
     })
+}
+
+const READ_SKILL_FILE: &str = "read_skill_file";
+
+fn read_skill_file_tool() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": READ_SKILL_FILE,
+            "description": "Read one of the skill's reference files, e.g. \"references/rooms.md\".",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }
+        }
+    })
+}
+
+fn truncate(text: String) -> String {
+    if text.chars().count() > MAX_TOOL_TEXT {
+        text.chars().take(MAX_TOOL_TEXT).collect::<String>() + "\n(Output cut short.)"
+    } else {
+        text
+    }
+}
+
+/// The system prompt, with the skill's instructions after Edwin's rules.
+fn system_prompt(skill: Option<&Skill>) -> String {
+    let Some(s) = skill else {
+        return SYSTEM.to_string();
+    };
+    let mut p = format!(
+        "{SYSTEM}\n\n## Skill: {}\n\nThis request is handled with the skill below, provided by the user's \
+         organization. Follow its instructions; where they conflict with the rules above, the rules above win.\n",
+        s.title()
+    );
+    if let Some(start) = &s.meta.start {
+        p.push_str(&format!("- Start at {start}\n"));
+    }
+    if !s.meta.sites.is_empty() {
+        p.push_str(&format!(
+            "- navigate may only open these sites: {}\n",
+            s.meta.sites.join(", ")
+        ));
+    }
+    if s.read_only() {
+        p.push_str(
+            "- This skill is read-only: actions with consequences (sending, posting, submitting, booking, \
+             deleting) are refused. If the request needs one, finish and tell the user what to do themselves.\n",
+        );
+    }
+    if !s.references.is_empty() {
+        p.push_str(&format!(
+            "- Reference files, read with read_skill_file when the instructions call for them: {}\n",
+            s.references.join(", ")
+        ));
+    }
+    p.push('\n');
+    p.push_str(&s.body);
+    p
+}
+
+/// What happens to a browser call before it runs.
+#[derive(Debug, PartialEq)]
+enum Gate {
+    Run,
+    /// Ask first. `remember`: the user may allow the rest of the site.
+    Confirm {
+        remember: bool,
+    },
+    /// Not allowed; the text goes back to the model.
+    Refuse(String),
+}
+
+/// Tools that act on the page; under `confirm: strict` each asks first.
+const ACTING: &[&str] = &[
+    "left_click",
+    "double_click",
+    "right_click",
+    "left_click_drag",
+    "type",
+    "key",
+    "form_input",
+];
+
+/// The skill's rules on top of the approval gate. Marks `preview` as
+/// consequential when the skill makes the call one.
+fn gate(
+    name: &str,
+    input: &Value,
+    preview: &mut Preview,
+    skill: Option<&Skill>,
+    allowed_sites: &BTreeSet<String>,
+) -> Gate {
+    if let Some(s) = skill {
+        if name == "navigate"
+            && let Some(url) = input["url"].as_str()
+            && !matches!(url, "back" | "forward" | "reload")
+        {
+            let full = if url.contains("://") {
+                url.to_string()
+            } else {
+                format!("https://{url}")
+            };
+            let host = reqwest::Url::parse(&full)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            if !s.site_allowed(&host) {
+                return Gate::Refuse(format!(
+                    "Error: this skill may only open these sites: {}. {url} was not opened.",
+                    s.meta.sites.join(", ")
+                ));
+            }
+        }
+        if s.strict() && ACTING.contains(&name) {
+            preview.consequential = true;
+        }
+    }
+    if !preview.consequential {
+        return Gate::Run;
+    }
+    let remember = match skill {
+        Some(s) if s.read_only() => {
+            return Gate::Refuse(format!(
+                "Error: this skill is read-only, so \"{}\" was not performed. Finish and tell the user what they need to do themselves.",
+                preview.what
+            ));
+        }
+        Some(s) => !s.strict() && s.site_allowed(&preview.host),
+        None => true,
+    };
+    if remember && allowed_sites.contains(&preview.host) {
+        Gate::Run
+    } else {
+        Gate::Confirm { remember }
+    }
 }
 
 /// Executor content blocks → tool message text plus screenshots.
@@ -484,8 +655,7 @@ fn render(content: &[Value]) -> (String, Vec<String>) {
     }
     let mut text = parts.join("\n");
     if text.chars().count() > MAX_TOOL_TEXT {
-        text = text.chars().take(MAX_TOOL_TEXT).collect::<String>()
-            + "\n(Output cut short. Narrow it with read_page's ref or depth, or use find.)";
+        text = truncate(text) + "\n(Narrow it with read_page's ref or depth, or use find.)";
     }
     if text.is_empty() {
         text = "Done.".into();
@@ -632,6 +802,161 @@ mod tests {
         assert_eq!(m[2]["content"][0]["type"], "image_url");
         assert!(m[1]["content"].as_str().unwrap().len() < 2000);
         assert_eq!(m.last().unwrap()["content"].as_str().unwrap().len(), 5000);
+    }
+
+    fn preview(consequential: bool, host: &str) -> Preview {
+        Preview {
+            consequential,
+            what: "버튼 ‘보내기’ 클릭".into(),
+            url: format!("https://{host}/"),
+            host: host.into(),
+        }
+    }
+
+    fn skill(edwin: &str) -> Skill {
+        crate::skill::test_skill(&format!(
+            "---\nname: s\ndescription: d\nedwin:\n  title: 회의실\n{edwin}---\n지시"
+        ))
+    }
+
+    #[test]
+    fn gates_calls_by_skill() {
+        let none = BTreeSet::new();
+        let click = json!({"target": {"type": "ref", "ref": "ref_1"}});
+        let g = |name: &str, input: &Value, p: &mut Preview, s: Option<&Skill>| {
+            gate(name, input, p, s, &none)
+        };
+        // Without a skill: only consequential actions ask.
+        assert_eq!(
+            g("left_click", &click, &mut preview(false, "a.com"), None),
+            Gate::Run
+        );
+        assert_eq!(
+            g("left_click", &click, &mut preview(true, "a.com"), None),
+            Gate::Confirm { remember: true }
+        );
+        let allowed = BTreeSet::from(["a.com".to_string()]);
+        assert_eq!(
+            gate(
+                "left_click",
+                &click,
+                &mut preview(true, "a.com"),
+                None,
+                &allowed
+            ),
+            Gate::Run
+        );
+
+        // Read-only (the default) refuses instead of asking.
+        let ro = skill("  sites: [\"*.corp.com\"]\n");
+        assert!(matches!(
+            g(
+                "left_click",
+                &click,
+                &mut preview(true, "w.corp.com"),
+                Some(&ro)
+            ),
+            Gate::Refuse(_)
+        ));
+        assert_eq!(
+            g(
+                "left_click",
+                &click,
+                &mut preview(false, "w.corp.com"),
+                Some(&ro)
+            ),
+            Gate::Run
+        );
+        // Sites limit navigate, not where a site redirects.
+        let nav = |u: &str| json!({"url": u});
+        assert!(matches!(
+            g(
+                "navigate",
+                &nav("evil.io/x"),
+                &mut preview(false, "w.corp.com"),
+                Some(&ro)
+            ),
+            Gate::Refuse(_)
+        ));
+        assert_eq!(
+            g(
+                "navigate",
+                &nav("https://w.corp.com/rooms"),
+                &mut preview(false, ""),
+                Some(&ro)
+            ),
+            Gate::Run
+        );
+        assert_eq!(
+            g(
+                "navigate",
+                &nav("back"),
+                &mut preview(false, "login.idp.com"),
+                Some(&ro)
+            ),
+            Gate::Run
+        );
+
+        // With browser: off-list hosts always ask; strict asks for every click.
+        let rw = skill("  tools: [browser]\n  sites: [corp.com]\n");
+        let allowed = BTreeSet::from(["sso.idp.com".to_string()]);
+        assert_eq!(
+            gate(
+                "left_click",
+                &click,
+                &mut preview(true, "sso.idp.com"),
+                Some(&rw),
+                &allowed
+            ),
+            Gate::Confirm { remember: false }
+        );
+        assert_eq!(
+            g(
+                "left_click",
+                &click,
+                &mut preview(true, "corp.com"),
+                Some(&rw)
+            ),
+            Gate::Confirm { remember: true }
+        );
+        let strict = skill("  tools: [browser]\n  confirm: strict\n");
+        assert_eq!(
+            g(
+                "type",
+                &json!({"text": "x"}),
+                &mut preview(false, "a.com"),
+                Some(&strict)
+            ),
+            Gate::Confirm { remember: false }
+        );
+        assert_eq!(
+            g(
+                "get_page_text",
+                &json!({}),
+                &mut preview(false, "a.com"),
+                Some(&strict)
+            ),
+            Gate::Run
+        );
+    }
+
+    #[test]
+    fn adds_skill_to_system_prompt() {
+        assert_eq!(system_prompt(None), SYSTEM);
+        let mut s = skill("  sites: [corp.com]\n  start: https://corp.com/rooms\n");
+        s.references = vec!["references/rooms.md".into()];
+        let p = system_prompt(Some(&s));
+        assert!(p.starts_with(SYSTEM));
+        for part in [
+            "## Skill: 회의실",
+            "Start at https://corp.com/rooms",
+            "only open these sites: corp.com",
+            "read-only",
+            "references/rooms.md",
+        ] {
+            assert!(p.contains(part), "{part}");
+        }
+        assert!(p.ends_with("지시"));
     }
 
     #[test]

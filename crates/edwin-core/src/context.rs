@@ -17,7 +17,9 @@ pub struct Context {
     pub log_dir: PathBuf,
     /// Edwin's own browser, shared by web tasks (one at a time).
     pub browser: BrowserManager,
-    /// Extra guided tours (`*.json`), e.g. for in-house sites.
+    /// Personal skills, one folder each.
+    pub skills_dir: Option<PathBuf>,
+    /// Guided tours (`*.json`) from before skills; loaded as guide skills.
     pub guides_dir: Option<PathBuf>,
 }
 
@@ -57,6 +59,7 @@ impl Context {
             shell: ShellEnv::new(),
             log_dir,
             browser: BrowserManager::new(default_browser_profile()),
+            skills_dir: None,
             guides_dir: None,
         }
     }
@@ -66,9 +69,35 @@ impl Context {
         self
     }
 
-    /// Built-in guides and those in the guides folder.
-    pub fn guides(&self) -> Vec<(crate::guide::Guide, bool)> {
-        crate::guide::catalog(self.guides_dir.as_deref()).0
+    pub fn with_skills_dir(mut self, dir: PathBuf) -> Self {
+        self.skills_dir = Some(dir);
+        self
+    }
+
+    /// Every skill that loads, and the errors of those that do not.
+    pub fn skill_catalog(&self) -> (Vec<crate::skill::Skill>, Vec<String>) {
+        let s = self.settings();
+        let team: Vec<PathBuf> = s
+            .skill_dirs
+            .iter()
+            .map(|d| d.trim())
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        crate::skill::catalog(&crate::skill::Dirs {
+            team: &team,
+            legacy_guides: self.guides_dir.as_deref(),
+            user: self.skills_dir.as_deref(),
+            disabled: &s.disabled_skills,
+        })
+    }
+
+    pub fn skills(&self) -> Vec<crate::skill::Skill> {
+        self.skill_catalog().0
+    }
+
+    pub fn skill(&self, name: &str) -> Option<crate::skill::Skill> {
+        self.skills().into_iter().find(|s| s.name == name)
     }
 
     /// Keep the browser profile (sign-ins, cookies) in `dir`.

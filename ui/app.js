@@ -245,7 +245,7 @@ function promptCard(job) {
         <p class="confirm-action">${esc(p.action)}</p>
         ${p.url ? `<p class="sub">${esc(p.url)}</p>` : ""}
         ${
-          p.site
+          p.site && p.remember
             ? `<label class="option"><input type="checkbox" id="allow-${job.id}" />
                  <span>${esc(p.site)}에서는 이번 작업 동안 다시 묻지 않기</span></label>`
             : ""
@@ -737,7 +737,7 @@ $("#clear-finished").addEventListener("click", async () => {
   await call("clear_finished");
 });
 
-// ---- guides ---------------------------------------------------------------
+// ---- skills ---------------------------------------------------------------
 
 async function startGuide(id) {
   const jobId = await call("start_guide", { id });
@@ -745,28 +745,40 @@ async function startGuide(id) {
   showJobs();
 }
 
-async function loadGuides() {
-  const v = await invoke("list_guides");
-  state.guidesDir = v.dir;
-  $("#quests").innerHTML = v.guides
-    .map(
-      (g, i) => `
-      <button class="quest" data-guide="${esc(g.id)}">
+const SKILL_SOURCE = { builtIn: "", team: "팀", user: "개인" };
+
+async function loadSkills() {
+  const v = await invoke("list_skills");
+  state.skillsDir = v.dir;
+  $("#quests").innerHTML = v.skills
+    .map((s, i) => {
+      const meta = [s.site, s.kind === "guide" ? `${s.steps}단계` : "스킬", SKILL_SOURCE[s.source], s.version && `v${s.version}`]
+        .filter(Boolean)
+        .map(esc)
+        .join("<br>");
+      const data = s.kind === "guide" ? `data-guide="${esc(s.name)}"` : `data-skill-example="${esc(s.example || s.title)}"`;
+      return `
+      <button class="quest" ${data} title="${esc(s.owner ? `문의: ${s.owner}` : s.name)}">
         <span class="quest-no">${i + 1}</span>
-        <span class="quest-text"><strong>${esc(g.title)}</strong><span>${esc(g.summary)}</span></span>
-        <span class="quest-meta">${esc(g.site)}<br>${g.steps}단계</span>
-      </button>`,
-    )
+        <span class="quest-text"><strong>${esc(s.title)}</strong><span>${esc(s.description)}</span></span>
+        <span class="quest-meta">${meta}</span>
+      </button>`;
+    })
     .join("");
   $("#guide-errors").hidden = !v.errors.length;
-  $("#guide-errors").textContent = v.errors.length ? `읽지 못한 가이드: ${v.errors.join(" / ")}` : "";
+  $("#guide-errors").textContent = v.errors.length ? `읽지 못한 스킬: ${v.errors.join(" / ")}` : "";
 }
 
 $("#quests").addEventListener("click", (e) => {
   const q = e.target.closest("[data-guide]");
-  if (q) startGuide(q.dataset.guide);
+  if (q) return startGuide(q.dataset.guide);
+  const s = e.target.closest("[data-skill-example]");
+  if (s) {
+    input.value = s.dataset.skillExample;
+    input.focus();
+  }
 });
-$("#open-guides-dir").addEventListener("click", () => state.guidesDir && call("open_path", { path: state.guidesDir }));
+$("#open-skills-dir").addEventListener("click", () => state.skillsDir && call("open_path", { path: state.skillsDir }));
 
 // ---- settings -------------------------------------------------------------
 
@@ -788,6 +800,8 @@ async function showSettings() {
   $("#hide-on-blur").checked = v.settings.hideOnBlur;
   $("#autostart").checked = v.autostart;
   $("#scan-roots").value = v.settings.scanRoots.join("\n");
+  $("#skill-dirs").value = v.settings.skillDirs.join("\n");
+  $("#disabled-skills").value = v.settings.disabledSkills.join("\n");
   $("#gh-api").value = v.settings.githubApi;
   state.settings = v.settings;
   $("#use-llm").checked = v.settings.useLlm;
@@ -905,6 +919,8 @@ $("#settings-save").addEventListener("click", async () => {
     hotkey: $("#hotkey").value.trim() || "Ctrl+Alt+Space",
     hideOnBlur: $("#hide-on-blur").checked,
     scanRoots: $("#scan-roots").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    skillDirs: $("#skill-dirs").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    disabledSkills: $("#disabled-skills").value.split("\n").map((s) => s.trim()).filter(Boolean),
     githubApi: $("#gh-api").value.trim() || "https://api.github.com",
     useLlm: $("#use-llm").checked,
     llm: formLlm(),
@@ -1006,7 +1022,7 @@ listen("jobs-cleared", reload);
 listen("repos-indexed", () => res.query && search());
 listen("launcher-shown", async () => {
   await reload();
-  loadGuides();
+  loadSkills();
   if (res.query) search();
   if ($("#settings").hidden) {
     input.focus();
@@ -1016,7 +1032,7 @@ listen("launcher-shown", async () => {
 
 (async () => {
   await reload();
-  loadGuides();
+  loadSkills();
   const v = await invoke("get_settings");
   $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
   input.focus();

@@ -135,6 +135,8 @@ pub enum Prompt {
         /// Host name of the page, e.g. "mail.example.com".
         site: String,
         url: String,
+        /// The user may allow later actions on this site without asking.
+        remember: bool,
     },
 }
 

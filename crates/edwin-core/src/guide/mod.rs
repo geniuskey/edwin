@@ -2,20 +2,12 @@
 //! a game tutorial. Edwin opens its browser, highlights the element to use,
 //! explains it in a bubble and moves on when the user has done the step.
 //!
-//! Guides are data (JSON): the built-in ones for github.com live next to this
-//! file, and more can be dropped into the guides folder (`*.json`), e.g. for
-//! in-house sites.
+//! Guides are data (JSON): a guide skill carries one in its `guide.json`
+//! (see [`crate::skill`]).
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use std::sync::LazyLock;
-
-const BUILT_IN: &[&str] = &[
-    include_str!("github-new-repo.json"),
-    include_str!("github-pages.json"),
-    include_str!("github-actions.json"),
-];
 
 /// An element on the page: the first visible match of `selector` whose text,
 /// label or value contains `text` (case ignored). Either may be left out.
@@ -109,31 +101,8 @@ pub struct Guide {
     pub steps: Vec<GuideStep>,
 }
 
-/// A guide as listed in the launcher.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GuideInfo {
-    pub id: String,
-    pub title: String,
-    pub summary: String,
-    pub site: String,
-    pub steps: usize,
-    pub built_in: bool,
-}
-
 impl Guide {
-    pub fn info(&self, built_in: bool) -> GuideInfo {
-        GuideInfo {
-            id: self.id.clone(),
-            title: self.title.clone(),
-            summary: self.summary.clone(),
-            site: self.site.clone(),
-            steps: self.steps.len(),
-            built_in,
-        }
-    }
-
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.id.trim().is_empty() || self.title.trim().is_empty() {
             return Err("id와 title이 필요합니다".into());
         }
@@ -146,50 +115,6 @@ impl Guide {
         }
         Ok(())
     }
-
-    fn matches(&self, text: &str) -> bool {
-        !self.keywords.is_empty()
-            && self
-                .keywords
-                .iter()
-                .all(|k| Regex::new(&format!("(?i){k}")).is_ok_and(|r| r.is_match(text)))
-    }
-}
-
-/// The built-in guides, then those in `dir` (a later guide with the same id
-/// replaces an earlier one). Files that cannot be read are reported in the
-/// second list.
-pub fn catalog(dir: Option<&Path>) -> (Vec<(Guide, bool)>, Vec<String>) {
-    let mut guides: Vec<(Guide, bool)> = BUILT_IN
-        .iter()
-        .map(|s| (serde_json::from_str(s).expect("built-in guide"), true))
-        .collect();
-    let mut errors = vec![];
-    let mut files: Vec<_> = dir
-        .and_then(|d| std::fs::read_dir(d).ok())
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("json"))
-        })
-        .collect();
-    files.sort();
-    for path in files {
-        let parsed = std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|s| serde_json::from_str::<Guide>(&s).map_err(|e| e.to_string()))
-            .and_then(|g| g.validate().map(|_| g));
-        match parsed {
-            Ok(g) => {
-                guides.retain(|(x, _)| x.id != g.id);
-                guides.push((g, false));
-            }
-            Err(e) => errors.push(format!("{}: {e}", path.display())),
-        }
-    }
-    (guides, errors)
 }
 
 /// "어떻게", "방법", "가이드": the user wants to learn, not to have it done.
@@ -198,72 +123,7 @@ static GUIDANCE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-/// The guide a request asks for, by the rules.
-pub fn find_for_request<'a>(text: &str, guides: &'a [(Guide, bool)]) -> Option<&'a Guide> {
-    if !GUIDANCE.is_match(text) {
-        return None;
-    }
-    guides.iter().map(|(g, _)| g).find(|g| g.matches(text))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn built_in_guides_are_valid() {
-        let (guides, errors) = catalog(None);
-        assert!(errors.is_empty());
-        assert_eq!(guides.len(), BUILT_IN.len());
-        for (g, _) in &guides {
-            g.validate().unwrap();
-            for k in &g.keywords {
-                Regex::new(k).unwrap();
-            }
-            for s in &g.steps {
-                assert!(!s.title.is_empty() && !s.body.is_empty(), "{}", g.id);
-            }
-        }
-    }
-
-    #[test]
-    fn picks_guides_from_requests() {
-        let (guides, _) = catalog(None);
-        let pick = |t: &str| find_for_request(t, &guides).map(|g| g.id.as_str());
-        assert_eq!(
-            pick("GitHub에 저장소 만드는 법 알려줘"),
-            Some("github-new-repo")
-        );
-        assert_eq!(pick("깃허브 레포 생성 가이드"), Some("github-new-repo"));
-        assert_eq!(pick("GitHub Pages 설정하는 방법"), Some("github-pages"));
-        assert_eq!(
-            pick("깃허브 페이지로 웹사이트 올리는 법"),
-            Some("github-pages")
-        );
-        assert_eq!(
-            pick("GitHub Actions 워크플로 처음 만드는 방법 알려줘"),
-            Some("github-actions")
-        );
-        // Not asking for guidance, or no guide for it.
-        assert_eq!(pick("GitHub에 저장소 만들어줘"), None);
-        assert_eq!(pick("날씨 알려줘"), None);
-    }
-
-    #[test]
-    fn folder_guides_replace_built_ins() {
-        let dir = std::env::temp_dir().join(format!("edwin-guides-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("a.json"),
-            r#"{"id":"github-pages","title":"사내판","start":"https://intra.example/x","steps":[{"title":"t","body":"b"}]}"#,
-        )
-        .unwrap();
-        std::fs::write(dir.join("bad.json"), "{").unwrap();
-        let (guides, errors) = catalog(Some(&dir));
-        std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(errors.len(), 1);
-        let g = guides.iter().find(|(g, _)| g.id == "github-pages").unwrap();
-        assert_eq!(g.0.title, "사내판");
-        assert!(!g.1);
-    }
+/// The request asks to be taught rather than to have it done.
+pub fn asks_for_guidance(text: &str) -> bool {
+    GUIDANCE.is_match(text)
 }

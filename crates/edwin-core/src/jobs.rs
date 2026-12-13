@@ -5,6 +5,7 @@ use crate::context::Context;
 use crate::intent::{self, Intent};
 use crate::model::*;
 use crate::shell::RunError;
+use crate::skill::Skill;
 use chrono::Local;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,21 +75,21 @@ impl JobManager {
         self.spawn(request, None)
     }
 
-    /// Start a guided tour directly, without interpreting a request.
-    pub fn submit_guide(&self, id: &str) -> Result<String, String> {
-        let guide = self
+    /// Start a guide skill directly, without interpreting a request.
+    pub fn submit_guide(&self, name: &str) -> Result<String, String> {
+        let skill = self
             .inner
             .ctx
-            .guides()
-            .into_iter()
-            .map(|(g, _)| g)
-            .find(|g| g.id == id)
+            .skill(name)
             .ok_or("가이드를 찾을 수 없습니다")?;
-        let title = format!("가이드: {}", guide.title);
-        Ok(self.spawn(&title, Some(guide)))
+        if !skill.is_guide() {
+            return Err("요청과 함께 실행하는 스킬입니다".into());
+        }
+        let title = format!("가이드: {}", skill.title());
+        Ok(self.spawn(&title, Some(skill)))
     }
 
-    fn spawn(&self, request: &str, guide: Option<crate::guide::Guide>) -> String {
+    fn spawn(&self, request: &str, skill: Option<Skill>) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         let job = Job {
             id: id.clone(),
@@ -134,8 +135,8 @@ impl JobManager {
         };
         let request = job.request.clone();
         tokio::spawn(async move {
-            let outcome = match guide {
-                Some(g) => crate::guide_job::run(&jc, g).await,
+            let outcome = match skill {
+                Some(s) => run_skill(&jc, &request, s).await,
                 None => run(&jc, &request).await,
             };
             jc.finish(outcome);
@@ -417,14 +418,11 @@ impl OutputSink<'_> {
 
 async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
     jc.start_step("interpret", "요청 해석", StepKind::Read);
-    let guides = jc.ctx().guides();
-    // A request for a guide by its topic words: no need to ask the LLM.
-    if let Some(g) = crate::guide::find_for_request(request, &guides) {
+    let skills = jc.ctx().skills();
+    // A skill's own rules match: no need to ask the LLM.
+    if let Some(s) = crate::skill::find_for_request(request, &skills) {
         let i = intent::Interpretation {
-            intent: Intent::Guide {
-                id: g.id.clone(),
-                title: g.title.clone(),
-            },
+            intent: skill_intent(s),
             by: "rules",
         };
         return finish_interpret(jc, i, "");
@@ -433,7 +431,7 @@ async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
     if jc.ctx().settings().use_llm
         && let Ok(cfg) = jc.ctx().llm()
     {
-        let list: Vec<_> = guides.iter().map(|(g, _)| g).collect();
+        let list: Vec<_> = skills.iter().collect();
         let r = tokio::select! {
             r = crate::llm::interpret(&jc.ctx().http, &cfg, request, &list) => Some(r),
             _ = jc.cancel.cancelled() => None,
@@ -445,6 +443,14 @@ async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
         }
     }
     finish_interpret(jc, intent::interpret_with_rules(request), &note)
+}
+
+fn skill_intent(s: &Skill) -> Intent {
+    Intent::Skill {
+        name: s.name.clone(),
+        title: s.title().to_string(),
+        guide: s.is_guide(),
+    }
 }
 
 fn finish_interpret(jc: &JobCtx, i: intent::Interpretation, note: &str) -> intent::Interpretation {
@@ -468,19 +474,25 @@ async fn run(jc: &JobCtx, request: &str) -> JobResultT<String> {
     match interpretation.intent {
         Intent::DevSetup { repo_hint } => crate::setup_job::run(jc, repo_hint).await,
         Intent::ActionsFailures { period } => crate::actions_job::run(jc, period).await,
-        Intent::WebTask => crate::browser_job::run(jc, request).await,
-        Intent::Guide { id, .. } => {
-            let guide = jc
+        Intent::WebTask => crate::browser_job::run(jc, request, None).await,
+        Intent::Skill { name, .. } => {
+            let skill = jc
                 .ctx()
-                .guides()
-                .into_iter()
-                .map(|(g, _)| g)
-                .find(|g| g.id == id)
-                .ok_or_else(|| JobError::Failed(format!("가이드 {id}를 찾을 수 없습니다")))?;
-            crate::guide_job::run(jc, guide).await
+                .skill(&name)
+                .ok_or_else(|| JobError::Failed(format!("스킬 {name}을 찾을 수 없습니다")))?;
+            run_skill(jc, request, skill).await
         }
         Intent::Unsupported => Err(JobError::Failed(
-            "아직 처리할 수 없는 요청입니다. 지금은 ‘개발환경 셋업·빌드’, ‘GitHub Actions 실패 조회’, ‘웹 작업(브라우저)’, ‘단계별 가이드’를 할 수 있습니다.".into(),
+            "아직 처리할 수 없는 요청입니다. 지금은 ‘개발환경 셋업·빌드’, ‘GitHub Actions 실패 조회’, ‘웹 작업(브라우저)’, ‘단계별 가이드’와 설치된 스킬을 할 수 있습니다.".into(),
         )),
+    }
+}
+
+async fn run_skill(jc: &JobCtx, request: &str, skill: Skill) -> JobResultT<String> {
+    match skill.guide {
+        Some(g) if skill.meta.kind == crate::skill::Kind::Guide => {
+            crate::guide_job::run(jc, g).await
+        }
+        _ => crate::browser_job::run(jc, request, Some(&skill)).await,
     }
 }

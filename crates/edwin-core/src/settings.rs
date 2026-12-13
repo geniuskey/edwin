@@ -21,6 +21,10 @@ pub struct Settings {
     pub hide_on_blur: bool,
     /// Browser for web tasks: "auto", "edge", "chrome" or a path to the executable.
     pub browser: String,
+    /// Shared skill folders (a team share, a synced repository), in order.
+    pub skill_dirs: Vec<String>,
+    /// Skills not to load, by name.
+    pub disabled_skills: Vec<String>,
 }
 
 impl Default for Settings {
@@ -33,6 +37,8 @@ impl Default for Settings {
             llm: LlmSettings::default(),
             hide_on_blur: true,
             browser: "auto".into(),
+            skill_dirs: vec![],
+            disabled_skills: vec![],
         }
     }
 }
