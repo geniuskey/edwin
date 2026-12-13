@@ -2,11 +2,39 @@
 
 use crate::browser::BrowserManager;
 use crate::llm::LlmConfig;
-use crate::settings::{Secret, SecretStore, Settings};
+use crate::settings::{LlmSettings, Secret, SecretStore, Settings};
 use crate::shell::{self, ShellEnv};
+use regex::Regex;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use tokio_util::sync::CancellationToken;
+
+const OPENAI_BASE: &str = "https://api.openai.com/v1";
+
+static GH_HOST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9.-]*(:\d+)?$").unwrap());
+
+fn env(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// The base URL `s` resolves to, and whether it came from OPENAI_BASE_URL.
+fn resolve_base(s: &LlmSettings) -> (String, bool) {
+    match Some(s.base_url.trim().to_string()).filter(|v| !v.is_empty()) {
+        Some(b) => (b, false),
+        None => match env("OPENAI_BASE_URL") {
+            Some(b) => (b.trim().to_string(), true),
+            None => (OPENAI_BASE.into(), false),
+        },
+    }
+}
+
+fn origin(url: &str) -> Option<String> {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization())
+}
 
 pub struct Context {
     pub http: reqwest::Client,
@@ -52,7 +80,10 @@ impl Context {
         log_dir: PathBuf,
     ) -> Self {
         Self {
-            http: reqwest::Client::builder().build().expect("HTTP client"),
+            http: reqwest::Client::builder()
+                .redirect(crate::llm::redirect_policy())
+                .build()
+                .expect("HTTP client"),
             settings: RwLock::new(settings),
             settings_path,
             secrets,
@@ -110,7 +141,14 @@ impl Context {
         self.settings.read().unwrap().clone()
     }
 
-    pub fn save_settings(&self, s: Settings) -> std::io::Result<()> {
+    /// Save `s`. The origin the API key is bound to is kept as it is; only
+    /// [`Self::set_llm_key`] changes it.
+    pub fn save_settings(&self, mut s: Settings) -> std::io::Result<()> {
+        s.llm.key_origin = self.settings().llm.key_origin;
+        self.write_settings(s)
+    }
+
+    fn write_settings(&self, s: Settings) -> std::io::Result<()> {
         if let Some(p) = &self.settings_path {
             s.save(p)?;
         }
@@ -118,12 +156,53 @@ impl Context {
         Ok(())
     }
 
-    /// The API key: stored in Edwin, else OPENAI_API_KEY.
-    pub fn llm_key(&self) -> Option<String> {
-        self.secrets
+    /// Store the LLM API key (None or blank deletes it) and bind it to the
+    /// origin of the saved base URL: it is never sent to another origin.
+    pub fn set_llm_key(&self, key: Option<&str>) -> Result<(), String> {
+        let mut s = self.settings();
+        match key.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(k) => {
+                let bound = origin(&resolve_base(&s.llm).0)
+                    .ok_or("LLM API 주소가 올바르지 않아 키를 저장할 수 없습니다")?;
+                self.secrets
+                    .set(Secret::LlmApiKey, k)
+                    .map_err(|e| e.to_string())?;
+                s.llm.key_origin = bound;
+            }
+            None => {
+                self.secrets
+                    .delete(Secret::LlmApiKey)
+                    .map_err(|e| e.to_string())?;
+                s.llm.key_origin.clear();
+            }
+        }
+        self.write_settings(s)
+            .map_err(|e| format!("설정을 저장할 수 없습니다: {e}"))
+    }
+
+    /// The key to send to `url`: the stored key when `url` has the origin it
+    /// is bound to, else OPENAI_API_KEY for OpenAI itself or an
+    /// OPENAI_BASE_URL server. Never over plain http to another machine.
+    fn llm_key_for(&self, url: &reqwest::Url, base_from_env: bool) -> Option<String> {
+        if !crate::llm::may_carry_key(url) {
+            return None;
+        }
+        let here = url.origin().ascii_serialization();
+        let saved = self.settings().llm;
+        let bound = Some(saved.key_origin.clone())
+            .filter(|o| !o.is_empty())
+            .or_else(|| origin(&resolve_base(&saved).0));
+        let stored = self
+            .secrets
             .get(Secret::LlmApiKey)
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
             .filter(|k| !k.trim().is_empty())
+            .filter(|_| bound.as_deref() == Some(here.as_str()));
+        stored.or_else(|| {
+            let openai = Some(here.as_str()) == origin(OPENAI_BASE).as_deref();
+            (openai || base_from_env)
+                .then(|| env("OPENAI_API_KEY"))
+                .flatten()
+        })
     }
 
     /// The LLM settings resolved for a call. Err explains what is missing.
@@ -138,27 +217,26 @@ impl Context {
 
     /// `s` resolved like `llm`, but the model may be empty (to list models
     /// before one is chosen).
-    pub fn llm_connection(&self, s: &crate::settings::LlmSettings) -> Result<LlmConfig, String> {
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let base_url = Some(s.base_url.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .or_else(|| env("OPENAI_BASE_URL"))
-            .unwrap_or_else(|| "https://api.openai.com/v1".into());
+    /// The stored key goes only to the origin it was saved for (see
+    /// [`Self::set_llm_key`]), so `s` may hold an unsaved, untrusted URL.
+    pub fn llm_connection(&self, s: &LlmSettings) -> Result<LlmConfig, String> {
+        let (base_url, base_from_env) = resolve_base(s);
         let model = Some(s.model.trim().to_string())
             .filter(|v| !v.is_empty())
             .or_else(|| env("EDWIN_LLM_MODEL"))
             .unwrap_or_default();
         let headers = crate::llm::parse_headers(&s.headers)
             .map_err(|e| format!("추가 헤더 설정 오류: {e}"))?;
-        let cfg = LlmConfig {
+        let mut cfg = LlmConfig {
             base_url,
             model,
-            api_key: self.llm_key(),
+            api_key: None,
             key_header: s.api_key_header.clone(),
             headers,
             vision: s.vision,
         };
-        cfg.endpoint()?;
+        let url = cfg.endpoint()?;
+        cfg.api_key = self.llm_key_for(&url, base_from_env);
         Ok(cfg)
     }
 
@@ -180,6 +258,9 @@ impl Context {
             }
         }
         let host = crate::github::web_host(&self.settings().github_api);
+        if !GH_HOST.is_match(&host) {
+            return None;
+        }
         self.shell.refresh().await;
         let out = shell::capture(
             &format!("gh auth token --hostname {host}"),
@@ -203,4 +284,72 @@ fn default_browser_profile() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("Edwin")
         .join("browser-profile")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::MemoryStore;
+
+    fn ctx(base_url: &str) -> Context {
+        let mut s = Settings::default();
+        s.llm.base_url = base_url.into();
+        s.llm.model = "m".into();
+        Context::new(
+            s,
+            None,
+            Arc::new(MemoryStore::default()),
+            std::env::temp_dir(),
+        )
+    }
+
+    fn key_for(c: &Context, base_url: &str) -> Option<String> {
+        let s = LlmSettings {
+            base_url: base_url.into(),
+            ..c.settings().llm
+        };
+        c.llm_connection(&s).unwrap().api_key
+    }
+
+    #[test]
+    fn stored_key_stays_with_its_origin() {
+        let c = ctx("https://gw.corp.example/v1");
+        c.set_llm_key(Some(" sk-1 ")).unwrap();
+        assert_eq!(c.settings().llm.key_origin, "https://gw.corp.example");
+        assert_eq!(c.llm().unwrap().api_key.as_deref(), Some("sk-1"));
+        assert_eq!(
+            key_for(&c, "https://gw.corp.example:443/other/v1").as_deref(),
+            Some("sk-1")
+        );
+        assert_eq!(key_for(&c, "https://evil.example/v1"), None);
+        assert_eq!(key_for(&c, "http://gw.corp.example/v1"), None);
+        // Saving other settings does not move the binding.
+        let mut s = c.settings();
+        s.llm.base_url = "https://evil.example/v1".into();
+        s.llm.key_origin = "https://evil.example".into();
+        c.save_settings(s).unwrap();
+        assert_eq!(c.settings().llm.key_origin, "https://gw.corp.example");
+        assert_eq!(c.llm().unwrap().api_key, None);
+        c.set_llm_key(None).unwrap();
+        assert_eq!(c.settings().llm.key_origin, "");
+    }
+
+    #[test]
+    fn no_keys_over_plain_http_to_other_machines() {
+        let c = ctx("http://10.0.0.5:8000/v1");
+        c.secrets.set(Secret::LlmApiKey, "sk-2").unwrap();
+        assert_eq!(c.llm().unwrap().api_key, None);
+        let local = ctx("http://localhost:11434/v1");
+        local.set_llm_key(Some("sk-3")).unwrap();
+        assert_eq!(local.llm().unwrap().api_key.as_deref(), Some("sk-3"));
+    }
+
+    #[test]
+    fn gh_hosts() {
+        assert!(GH_HOST.is_match("github.com"));
+        assert!(GH_HOST.is_match("ghe.corp:8443"));
+        assert!(!GH_HOST.is_match("x & calc"));
+        assert!(!GH_HOST.is_match("-x"));
+        assert!(!GH_HOST.is_match("a;b"));
+    }
 }

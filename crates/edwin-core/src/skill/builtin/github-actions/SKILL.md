@@ -5,7 +5,7 @@ edwin:
   title: GitHub Actions 첫 워크플로 만들기
   kind: guide
   match:
-    - "actions?|액션|워크\\s*플로|workflow|\\bci\\b|자동\\s*(화|빌드|배포|실행)"
+    - "(^|[^a-z])actions?([^a-z]|$)|액션|워크\\s*플로|(^|[^a-z])workflows?([^a-z]|$)|(^|[^a-z])ci([^a-z]|$)|자동\\s*(화|빌드|배포|실행)"
   examples:
     - GitHub Actions 워크플로 처음 만드는 방법 알려줘
 ---

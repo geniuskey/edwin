@@ -73,6 +73,38 @@ impl LlmConfig {
     }
 }
 
+/// Follow redirects only within the same origin, so the API key and extra
+/// headers never reach another server.
+pub(crate) fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|a| {
+        let same = a
+            .previous()
+            .last()
+            .is_some_and(|p| p.origin() == a.url().origin());
+        if same && a.previous().len() <= 10 {
+            a.follow()
+        } else {
+            a.stop()
+        }
+    })
+}
+
+/// A key may go to `url`: https, or http to this machine.
+pub(crate) fn may_carry_key(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
 static ENV_REF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap());
 
@@ -137,10 +169,9 @@ pub async fn chat(
         .await
         .map_err(send_error)?;
     if resp.status().is_success() {
-        return resp
-            .json()
-            .await
-            .map_err(|e| ApiError::Transient(format!("응답 해석 실패: {e}"), None));
+        return resp.json().await.map_err(|e| {
+            ApiError::Transient(format!("응답 해석 실패: {}", e.without_url()), None)
+        });
     }
     Err(status_error(resp).await)
 }
@@ -153,10 +184,12 @@ pub async fn models(http: &reqwest::Client, cfg: &LlmConfig) -> Result<Vec<Strin
     if !resp.status().is_success() {
         return Err(status_error(resp).await);
     }
-    let v: Value = resp
-        .json()
-        .await
-        .map_err(|e| ApiError::Other(format!("모델 목록 응답을 해석할 수 없습니다: {e}")))?;
+    let v: Value = resp.json().await.map_err(|e| {
+        ApiError::Other(format!(
+            "모델 목록 응답을 해석할 수 없습니다: {}",
+            e.without_url()
+        ))
+    })?;
     Ok(model_ids(&v))
 }
 
@@ -179,7 +212,7 @@ fn send_error(e: reqwest::Error) -> ApiError {
     let detail = if e.is_timeout() {
         "응답 시간 초과".to_string()
     } else {
-        e.to_string()
+        e.without_url().to_string()
     };
     ApiError::Transient(detail, None)
 }
@@ -454,6 +487,43 @@ mod tests {
                 .as_str(),
             "https://gw/v1/models?k=1"
         );
+    }
+
+    #[test]
+    fn keys_only_over_https_or_loopback() {
+        let ok = |u: &str| may_carry_key(&reqwest::Url::parse(u).unwrap());
+        assert!(ok("https://gw.example/v1"));
+        assert!(ok("http://localhost:11434/v1"));
+        assert!(ok("http://127.0.0.1:1234/v1"));
+        assert!(ok("http://[::1]:8000/v1"));
+        assert!(!ok("http://10.0.0.5/v1"));
+        assert!(!ok("http://localhost.evil.io/v1"));
+    }
+
+    #[tokio::test]
+    async fn does_not_follow_redirects_to_other_origins() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://evil.invalid/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let http = reqwest::Client::builder()
+            .redirect(redirect_policy())
+            .build()
+            .unwrap();
+        let resp = http
+            .get(format!("http://{addr}/v1/models"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 307);
     }
 
     #[test]
