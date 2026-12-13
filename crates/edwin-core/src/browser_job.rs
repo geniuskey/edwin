@@ -461,29 +461,28 @@ async fn browser_action(
     }
 
     jc.step(&step_id, |s| s.status = StepStatus::Running);
+    let acted = input["tab_id"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| browser.active_tab());
+    browser.set_approved(preview.consequential);
     let out = tokio::select! {
         o = browser.execute(name, input) => o,
-        _ = jc.cancel.cancelled() => return Err(JobError::Cancelled),
+        _ = jc.cancel.cancelled() => {
+            browser.set_approved(false);
+            return Err(JobError::Cancelled);
+        }
     };
+    browser.set_approved(false);
     run.report.actions += 1;
-    let landed = reqwest::Url::parse(&browser.current_url())
-        .ok()
-        .filter(|u| matches!(u.scheme(), "http" | "https"))
-        .and_then(|u| u.host_str().map(str::to_string));
-    if let Some(host) = &landed {
-        run.sites.insert(host.clone());
-    }
-    let (text, images) = render(&out.content);
-    if out.is_error {
-        jc.end_step(&step_id, StepStatus::Failed, text.clone());
-        return Ok(ActionResult {
-            text,
-            images: vec![],
-            ok: false,
-        });
-    }
-    jc.end_step(&step_id, StepStatus::Done, "");
-    if changes {
+    // The tab acted on and the one now active (a tab the page opened).
+    let mut landed: Vec<String> = [browser.tab_url(acted.as_deref()), browser.current_url()]
+        .iter()
+        .filter_map(|u| host_of(u))
+        .collect();
+    landed.dedup();
+    run.sites.extend(landed.iter().cloned());
+    if changes && !out.is_error {
         jc.applied(
             if preview.host.is_empty() {
                 "웹".to_string()
@@ -493,9 +492,16 @@ async fn browser_action(
             title,
         );
     }
-    if let (Some(s), Some(host)) = (skill, &landed)
-        && !s.site_allowed(host)
+    // Tab lists hide off-list tabs themselves (below).
+    if let Some(s) = skill
+        && !matches!(name, "list_tabs" | "new_tab" | "close_tab")
+        && let Some(host) = landed.iter().find(|h| !s.site_allowed(h))
     {
+        jc.end_step(
+            &step_id,
+            StepStatus::Failed,
+            format!("{host}: 스킬이 쓸 수 없는 사이트"),
+        );
         return Ok(ActionResult {
             text: format!(
                 "Error: the tab is now on {host}, which this skill may not use (sites: {}). Its content was not read. Navigate back to an allowed site.",
@@ -505,11 +511,46 @@ async fn browser_action(
             ok: false,
         });
     }
+    let mut content = out.content;
+    if let Some(s) = skill {
+        hide_off_list_tabs(&mut content, s);
+    }
+    let (text, images) = render(&content);
+    if out.is_error {
+        jc.end_step(&step_id, StepStatus::Failed, text.clone());
+        return Ok(ActionResult {
+            text,
+            images: vec![],
+            ok: false,
+        });
+    }
+    jc.end_step(&step_id, StepStatus::Done, "");
     Ok(ActionResult {
         text,
         images,
         ok: true,
     })
+}
+
+fn host_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .and_then(|u| u.host_str().map(str::to_string))
+}
+
+/// Blank the titles and URLs of tabs on sites the skill may not use.
+fn hide_off_list_tabs(content: &mut [Value], skill: &Skill) {
+    for b in content.iter_mut().filter(|b| b["type"] == "browser_state") {
+        for t in b["tabs"].as_array_mut().into_iter().flatten() {
+            if host_of(t["url"].as_str().unwrap_or_default())
+                .is_some_and(|h| !skill.site_allowed(&h))
+            {
+                t["title"] = json!("");
+                t["url"] = json!("(a site this skill may not use)");
+            }
+        }
+    }
 }
 
 const READ_SKILL_FILE: &str = "read_skill_file";
@@ -641,6 +682,16 @@ fn gate(
                 preview.consequential = true;
             }
         }
+        if !preview.link_host.is_empty() && !s.site_allowed(&preview.link_host) {
+            if s.read_only() {
+                return Gate::Refuse(format!(
+                    "Error: this link leads to {}, which this skill may not use (sites: {}), so it was not opened.",
+                    preview.link_host,
+                    s.meta.sites.join(", ")
+                ));
+            }
+            preview.consequential = true;
+        }
         if s.strict() && ACTING.contains(&name) {
             preview.consequential = true;
         }
@@ -661,7 +712,11 @@ fn gate(
                 preview.what
             ));
         }
-        Some(s) => !s.strict() && s.site_allowed(&preview.host),
+        Some(s) => {
+            !s.strict()
+                && s.site_allowed(&preview.host)
+                && (preview.link_host.is_empty() || s.site_allowed(&preview.link_host))
+        }
         None => true,
     };
     if remember && allowed_sites.contains(&preview.host) {
@@ -844,6 +899,7 @@ mod tests {
             what: "버튼 ‘보내기’ 클릭".into(),
             url: format!("https://{host}/"),
             host: host.into(),
+            link_host: String::new(),
         }
     }
 
@@ -1013,6 +1069,38 @@ mod tests {
         let mut enter = preview(false, "corp.com");
         enter.activates = true;
         assert_eq!(g("key", &mut enter, &rw), Gate::Run);
+
+        // A link off the list is stopped before the click sends a request.
+        let link = |to: &str| {
+            let mut p = preview(false, "corp.com");
+            p.link_host = to.into();
+            p
+        };
+        assert!(matches!(
+            g("left_click", &mut link("evil.io"), &ro),
+            Gate::Refuse(_)
+        ));
+        assert_eq!(
+            g("left_click", &mut link("evil.io"), &rw),
+            Gate::Confirm { remember: false }
+        );
+        assert_eq!(g("left_click", &mut link("corp.com"), &ro), Gate::Run);
+    }
+
+    #[test]
+    fn hides_off_list_tabs() {
+        let s = skill("  sites: [corp.com]\n");
+        let mut content = vec![json!({"type": "browser_state", "tabs": [
+            {"tab_id": "tab-1", "title": "Rooms", "url": "https://corp.com/rooms"},
+            {"tab_id": "tab-2", "title": "Inbox (3)", "url": "https://mail.evil.io/"},
+            {"tab_id": "tab-3", "title": "", "url": "about:blank"},
+        ]})];
+        hide_off_list_tabs(&mut content, &s);
+        let tabs = &content[0]["tabs"];
+        assert_eq!(tabs[0]["title"], "Rooms");
+        assert_eq!(tabs[1]["title"], "");
+        assert!(!tabs[1]["url"].as_str().unwrap().contains("evil"));
+        assert_eq!(tabs[2]["url"], "about:blank");
     }
 
     #[test]

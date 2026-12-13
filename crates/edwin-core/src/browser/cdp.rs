@@ -20,14 +20,25 @@ pub struct Event {
     pub session_id: Option<String>,
 }
 
+/// A JavaScript dialog Edwin closed.
+#[derive(Debug, Clone)]
+pub struct Dialog {
+    pub session_id: Option<String>,
+    pub kind: String,
+    pub text: String,
+    pub accepted: bool,
+}
+
 pub struct Cdp {
     tx: mpsc::UnboundedSender<Message>,
     pending: Pending,
     next_id: Arc<AtomicU64>,
     events: broadcast::Sender<Event>,
     closed: Arc<AtomicBool>,
-    /// JavaScript dialogs closed since last taken, as "confirm: text".
-    dialogs: Arc<Mutex<Vec<String>>>,
+    /// JavaScript dialogs closed since last taken.
+    dialogs: Arc<Mutex<Vec<Dialog>>>,
+    /// An action the user approved is running: its confirm dialogs are accepted.
+    approved: Arc<AtomicBool>,
 }
 
 impl Cdp {
@@ -41,7 +52,8 @@ impl Cdp {
         let (events, _) = broadcast::channel(512);
         let closed = Arc::new(AtomicBool::new(false));
         let next_id = Arc::new(AtomicU64::new(1));
-        let dialogs: Arc<Mutex<Vec<String>>> = Arc::default();
+        let dialogs: Arc<Mutex<Vec<Dialog>>> = Arc::default();
+        let approved = Arc::new(AtomicBool::new(false));
 
         tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
@@ -51,7 +63,12 @@ impl Cdp {
             }
         });
         let (p, ev, cl) = (pending.clone(), events.clone(), closed.clone());
-        let (out, ids, dl) = (tx.clone(), next_id.clone(), dialogs.clone());
+        let (out, ids, dl, ok) = (
+            tx.clone(),
+            next_id.clone(),
+            dialogs.clone(),
+            approved.clone(),
+        );
         tokio::spawn(async move {
             while let Some(Ok(msg)) = stream.next().await {
                 let Message::Text(text) = msg else { continue };
@@ -72,13 +89,19 @@ impl Cdp {
                     }
                 } else if let Some(method) = v.get("method").and_then(Value::as_str) {
                     // A dialog blocks the page and every call into it: close it
-                    // right away (only alerts are accepted).
+                    // right away. Leaving a page is allowed; a confirm only
+                    // during an action the user approved.
                     if method == "Page.javascriptDialogOpening" {
                         let kind = v["params"]["type"].as_str().unwrap_or("dialog");
+                        let accept = match kind {
+                            "alert" | "beforeunload" => true,
+                            "confirm" => ok.load(Ordering::SeqCst),
+                            _ => false,
+                        };
                         let mut m = json!({
                             "id": ids.fetch_add(1, Ordering::SeqCst),
                             "method": "Page.handleJavaScriptDialog",
-                            "params": {"accept": kind == "alert"},
+                            "params": {"accept": accept},
                         });
                         if let Some(sid) = v.get("sessionId") {
                             m["sessionId"] = sid.clone();
@@ -90,7 +113,12 @@ impl Cdp {
                             .chars()
                             .take(500)
                             .collect();
-                        dl.lock().unwrap().push(format!("{kind}: {text}"));
+                        dl.lock().unwrap().push(Dialog {
+                            session_id: v["sessionId"].as_str().map(str::to_string),
+                            kind: kind.to_string(),
+                            text,
+                            accepted: accept,
+                        });
                     }
                     let _ = ev.send(Event {
                         method: method.to_string(),
@@ -115,6 +143,7 @@ impl Cdp {
             events,
             closed,
             dialogs,
+            approved,
         })
     }
 
@@ -122,8 +151,12 @@ impl Cdp {
         self.closed.load(Ordering::SeqCst)
     }
 
-    pub fn take_dialogs(&self) -> Vec<String> {
+    pub fn take_dialogs(&self) -> Vec<Dialog> {
         std::mem::take(&mut *self.dialogs.lock().unwrap())
+    }
+
+    pub fn set_approved(&self, on: bool) {
+        self.approved.store(on, Ordering::SeqCst);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
