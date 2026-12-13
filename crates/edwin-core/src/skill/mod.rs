@@ -21,19 +21,31 @@ pub const BROWSER: &str = "browser";
 pub const BROWSER_READ: &str = "browser.read";
 
 macro_rules! built_in {
-    ($name:literal) => {
+    (guide $name:literal) => {
         (
             $name,
             include_str!(concat!("builtin/", $name, "/SKILL.md")),
-            include_str!(concat!("builtin/", $name, "/guide.json")),
+            Some(include_str!(concat!("builtin/", $name, "/guide.json"))),
+        )
+    };
+    (agent $name:literal) => {
+        (
+            $name,
+            include_str!(concat!("builtin/", $name, "/SKILL.md")),
+            None,
         )
     };
 }
 
-const BUILT_IN: &[(&str, &str, &str)] = &[
-    built_in!("github-new-repo"),
-    built_in!("github-pages"),
-    built_in!("github-actions"),
+/// Built-in skills: name, SKILL.md and, for guides, guide.json.
+const BUILT_IN: &[(&str, &str, Option<&str>)] = &[
+    built_in!(guide "github-new-repo"),
+    built_in!(guide "github-pages"),
+    built_in!(guide "github-actions"),
+    built_in!(guide "first-web-page"),
+    built_in!(agent "tech-terms"),
+    // After tech-terms: "이 에러 무슨 뜻이야" is about the error.
+    built_in!(agent "error-explainer"),
 ];
 
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9-]{0,63}$").unwrap());
@@ -547,7 +559,7 @@ pub fn catalog(dirs: &Dirs) -> (Vec<Skill>, Vec<String>) {
     for (name, md, guide_json) in BUILT_IN {
         let s = parse(
             md,
-            Some(guide_json),
+            *guide_json,
             Source::BuiltIn,
             None,
             vec![],
@@ -630,10 +642,20 @@ references/rooms.md를 읽는다.
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(skills.len(), BUILT_IN.len());
         for s in &skills {
-            assert!(s.is_guide());
+            if !s.is_guide() {
+                // Agent skills only read public pages: no login, no changes.
+                assert!(s.read_only() && s.guide.is_none(), "{}", s.name);
+                assert!(!s.body.is_empty() && !s.meta.examples.is_empty(), "{}", s.name);
+                continue;
+            }
             let g = s.guide.as_ref().unwrap();
             assert_eq!(g.id, s.name);
-            assert_eq!(g.site, "github.com");
+            let site = if s.name.starts_with("github-") {
+                "github.com"
+            } else {
+                "www.w3schools.com"
+            };
+            assert_eq!(g.site, site);
             for step in &g.steps {
                 assert!(
                     !step.title.is_empty() && !step.body.is_empty(),
@@ -660,8 +682,23 @@ references/rooms.md를 읽는다.
             pick("GitHub Actions 워크플로 처음 만드는 방법 알려줘"),
             Some("github-actions")
         );
+        assert_eq!(pick("웹페이지 처음 만들어 보고 싶어 알려줘"), Some("first-web-page"));
+        assert_eq!(pick("HTML이 뭐야?"), Some("tech-terms"));
+        assert_eq!(pick("깃허브랑 깃 차이가 뭐예요"), Some("tech-terms"));
+        assert_eq!(
+            pick("TypeError: x is not a function 이 에러 무슨 뜻이야"),
+            Some("error-explainer")
+        );
+        assert_eq!(pick("npm install이 안 돼요 도와줘"), Some("error-explainer"));
+        // GitHub guides keep their requests.
+        assert_eq!(
+            pick("GitHub Pages로 웹사이트 만드는 방법"),
+            Some("github-pages")
+        );
         // Not asking for guidance, or no skill for it.
         assert_eq!(pick("GitHub에 저장소 만들어줘"), None);
+        assert_eq!(pick("이 PC에서 FolderAI를 빌드할 수 있게 준비해줘"), None);
+        assert_eq!(pick("이번 주에 실패한 Actions를 모아줘"), None);
         assert_eq!(pick("날씨 알려줘"), None);
         // Tasks to be done, and words that only contain a keyword.
         assert_eq!(pick("이번 주 실패한 Actions 알려줘"), None);
@@ -711,7 +748,7 @@ references/rooms.md를 읽는다.
                 .1
                 .replace("GitHub Pages로 웹사이트 게시하기", "사내판"),
         );
-        write(&user, "github-pages/guide.json", BUILT_IN[1].2);
+        write(&user, "github-pages/guide.json", BUILT_IN[1].2.unwrap());
         write(
             &user,
             "broken/SKILL.md",
@@ -746,6 +783,9 @@ references/rooms.md를 읽는다.
             names,
             [
                 "github-new-repo",
+                "first-web-page",
+                "tech-terms",
+                "error-explainer",
                 "room-booking",
                 "old-guide",
                 "github-pages"

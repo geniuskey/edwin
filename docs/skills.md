@@ -103,7 +103,7 @@ edwin:
 
 뒤에 오는 곳이 같은 `name`을 덮어씁니다.
 
-1. 내장: `crates/edwin-core/src/skill/builtin/<name>/` (바이너리에 포함)
+1. 내장: `crates/edwin-core/src/skill/builtin/<name>/` (바이너리에 포함, `skill/mod.rs`의 `BUILT_IN`에 `guide`/`agent`로 등록. 내장 skill은 `references/`를 쓸 수 없음)
 2. 팀: 설정 ‘팀 스킬 폴더’(`skillDirs`)의 폴더들, 적은 순서대로
 3. 예전 가이드: `<설정 폴더>/guides/*.json`을 `kind: guide` skill로 읽음
 4. 개인: `<설정 폴더>/skills/` (런처의 ‘스킬 폴더’)
