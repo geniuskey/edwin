@@ -380,6 +380,10 @@ struct Tab {
     target_id: String,
     session_id: String,
     world: Option<i64>,
+    /// Document (loader) the world was made in.
+    loader: String,
+    /// The page may have been replaced since: check the world before use.
+    recheck: bool,
     /// Isolated worlds created so far; seeds ref numbering so refs from an
     /// earlier page are never reused.
     worlds: u32,
@@ -723,6 +727,8 @@ impl Browser {
                 target_id,
                 session_id,
                 world: None,
+                loader: String::new(),
+                recheck: false,
                 worlds: 0,
                 url: url.into(),
                 title: title.into(),
@@ -767,10 +773,20 @@ impl Browser {
     /// Show the tab in its window: background tabs neither paint nor take input.
     async fn bring(&mut self, tab_id: Option<&str>) -> Result<()> {
         let tab = self.tab(tab_id)?;
-        if self.front.as_deref() == Some(tab.tab_id.as_str()) {
+        let (id, target) = (tab.tab_id.clone(), tab.target_id.clone());
+        // The user may have switched tabs since, or the tab opened in the background.
+        if self.front.as_deref() == Some(id.as_str())
+            && self
+                .eval_main(
+                    Some(&id),
+                    "document.visibilityState",
+                    Duration::from_secs(1),
+                )
+                .await
+                .is_ok_and(|v| v == "visible")
+        {
             return Ok(());
         }
-        let (id, target) = (tab.tab_id.clone(), tab.target_id.clone());
         // A minimized window is hidden: input and screenshots would not work.
         if let Ok(w) = self
             .cdp
@@ -830,35 +846,8 @@ impl Browser {
         let session = self.tabs[idx].session_id.clone();
         for attempt in 0..2 {
             let ctx = match self.tabs[idx].world {
-                Some(c) if attempt == 0 => c,
-                _ => {
-                    let tree = self
-                        .cdp
-                        .call("Page.getFrameTree", json!({}), Some(&session))
-                        .await?;
-                    let frame = tree["frameTree"]["frame"]["id"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
-                    let w = self
-                        .cdp
-                        .call(
-                            "Page.createIsolatedWorld",
-                            json!({"frameId": frame, "worldName": "edwin"}),
-                            Some(&session),
-                        )
-                        .await?;
-                    let c = w["executionContextId"]
-                        .as_i64()
-                        .ok_or_else(|| anyhow!("isolated world"))?;
-                    let seed = self.tabs[idx].worlds * 10_000;
-                    self.tabs[idx].worlds += 1;
-                    self.cdp
-                        .call("Runtime.evaluate", json!({"expression": format!("globalThis.__edwinSeed={seed};{PAGE_JS}"), "contextId": c}), Some(&session))
-                        .await?;
-                    self.tabs[idx].world = Some(c);
-                    c
-                }
+                Some(c) if attempt == 0 && !self.tabs[idx].recheck => c,
+                _ => self.world(idx, &session).await?,
             };
             let r = self
                 .cdp
@@ -880,19 +869,68 @@ impl Browser {
                         .to_string();
                     // Helpers missing: the document changed under the old world.
                     if attempt == 0 && msg.contains("__edwin") {
-                        self.tabs[idx].world = None;
                         continue;
                     }
                     bail!("{msg}");
                 }
-                Err(e) if attempt == 0 => {
-                    let _ = e;
-                    self.tabs[idx].world = None;
-                }
+                Err(_) if attempt == 0 => {}
                 Err(e) => return Err(e),
             }
         }
         bail!("page script failed")
+    }
+
+    /// The tab's isolated world, made anew (with the helpers loaded) unless
+    /// the document is the one the current world was made in and that world
+    /// still answers: it remembers fields that were password fields.
+    async fn world(&mut self, idx: usize, session: &str) -> Result<i64> {
+        self.tabs[idx].recheck = false;
+        let tree = self
+            .cdp
+            .call("Page.getFrameTree", json!({}), Some(session))
+            .await?;
+        let frame = &tree["frameTree"]["frame"];
+        let loader = frame["loaderId"].as_str().unwrap_or_default().to_string();
+        if let Some(c) = self.tabs[idx].world
+            && !loader.is_empty()
+            && loader == self.tabs[idx].loader
+        {
+            let probe =
+                json!({"expression": "typeof __edwin", "contextId": c, "returnByValue": true});
+            let alive = self
+                .cdp
+                .call_timeout(
+                    "Runtime.evaluate",
+                    probe,
+                    Some(session),
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_ok_and(|v| v["result"]["value"] == "object");
+            if alive {
+                return Ok(c);
+            }
+        }
+        let w = self
+            .cdp
+            .call(
+                "Page.createIsolatedWorld",
+                json!({"frameId": frame["id"], "worldName": "edwin"}),
+                Some(session),
+            )
+            .await?;
+        let c = w["executionContextId"]
+            .as_i64()
+            .ok_or_else(|| anyhow!("isolated world"))?;
+        let seed = self.tabs[idx].worlds * 10_000;
+        self.tabs[idx].worlds += 1;
+        let load = json!({"expression": format!("globalThis.__edwinSeed={seed};{PAGE_JS}"), "contextId": c});
+        self.cdp
+            .call("Runtime.evaluate", load, Some(session))
+            .await?;
+        self.tabs[idx].world = Some(c);
+        self.tabs[idx].loader = loader;
+        Ok(c)
     }
 
     /// CSS-pixel viewport and the factor from CSS pixels to image pixels.
@@ -905,6 +943,79 @@ impl Browser {
         );
         let scale = (MAX_IMAGE / w.max(h)).min(1.0);
         Ok((w, h, dpr, scale))
+    }
+
+    /// Scroll position of the viewport in the document, in CSS pixels.
+    async fn scroll_offset(&mut self, tab_id: Option<&str>) -> Result<(f64, f64)> {
+        let v = self
+            .js(tab_id, "[visualViewport.pageLeft, visualViewport.pageTop]")
+            .await?;
+        Ok((v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0)))
+    }
+
+    /// `__edwin.<f>(x, y, node)` with the node the browser hit-tests at the
+    /// viewport point: unlike elementFromPoint, it sees into closed shadow
+    /// roots. Falls back to `__edwin.<f>(x, y)`.
+    async fn at_point(&mut self, tab_id: Option<&str>, x: f64, y: f64, f: &str) -> Result<Value> {
+        match self.hit_node(tab_id, x, y, f).await {
+            Ok(v) => Ok(v),
+            Err(_) => self.js(tab_id, &format!("__edwin.{f}({x}, {y})")).await,
+        }
+    }
+
+    async fn hit_node(&mut self, tab_id: Option<&str>, x: f64, y: f64, f: &str) -> Result<Value> {
+        let (sx, sy) = self.scroll_offset(tab_id).await?;
+        let idx = self.tab_index(tab_id)?;
+        let session = self.tabs[idx].session_id.clone();
+        let ctx = self.tabs[idx]
+            .world
+            .ok_or_else(|| anyhow!("isolated world"))?;
+        let n = self
+            .cdp
+            .call(
+                "DOM.getNodeForLocation",
+                json!({"x": (x + sx).round() as i64, "y": (y + sy).round() as i64, "includeUserAgentShadowDOM": false}),
+                Some(&session),
+            )
+            .await?;
+        let o = self
+            .cdp
+            .call(
+                "DOM.resolveNode",
+                json!({"backendNodeId": n["backendNodeId"], "executionContextId": ctx}),
+                Some(&session),
+            )
+            .await?;
+        let id = o["object"]["objectId"]
+            .as_str()
+            .ok_or_else(|| anyhow!("node"))?
+            .to_string();
+        let r = self
+            .cdp
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": id,
+                    "functionDeclaration": format!("function(x, y) {{ return __edwin.{f}(x, y, this); }}"),
+                    "arguments": [{"value": x}, {"value": y}],
+                    "returnByValue": true,
+                }),
+                Some(&session),
+            )
+            .await;
+        let _ = self
+            .cdp
+            .call(
+                "Runtime.releaseObject",
+                json!({"objectId": id}),
+                Some(&session),
+            )
+            .await;
+        let r = r?;
+        if r.get("exceptionDetails").is_some() {
+            bail!("page script failed");
+        }
+        Ok(r["result"]["value"].clone())
     }
 
     /// Wait for a navigation the last action may have started.
@@ -997,7 +1108,9 @@ impl Browser {
         let (out_w, out_h) = match region {
             None => ((w * scale).round(), (h * scale).round()),
             Some([x0, y0, x1, y1]) => {
-                let (cx0, cy0) = (x0.min(x1) / scale, y0.min(y1) / scale);
+                // The clip is in document coordinates.
+                let (sx, sy) = self.scroll_offset(tab_id).await?;
+                let (cx0, cy0) = (x0.min(x1) / scale + sx, y0.min(y1) / scale + sy);
                 let (cw, ch) = (
                     ((x1 - x0).abs() / scale).max(1.0),
                     ((y1 - y0).abs() / scale).max(1.0),
@@ -1119,7 +1232,9 @@ impl Browser {
                         role_ko(d["role"].as_str().unwrap_or("")),
                         d["name"].as_str().unwrap_or("")
                     );
-                    p.consequential = click_is_consequential(&d);
+                    let hit = self.hit_target(tab_id, &input["target"]).await;
+                    p.consequential = click_is_consequential(&d)
+                        || hit.as_ref().is_some_and(click_is_consequential);
                     p.link_host = link_host(&p.url, &d);
                 }
             }
@@ -1137,11 +1252,16 @@ impl Browser {
             "left_click_drag" => {
                 let from = self.describe_target(tab_id, &input["from"]).await;
                 let to = self.describe_target(tab_id, &input["target"]).await;
+                let hits = [
+                    self.hit_target(tab_id, &input["from"]).await,
+                    self.hit_target(tab_id, &input["target"]).await,
+                ];
                 p.activates = true;
                 p.consequential = match (from, to) {
                     (Some(a), Some(b)) => {
                         click_is_consequential(&a)
                             || click_is_consequential(&b)
+                            || hits.iter().flatten().any(click_is_consequential)
                             || drag_is_click(&input["from"], &input["target"])
                     }
                     _ => true,
@@ -1179,12 +1299,30 @@ impl Browser {
                 .ok(),
             Target::Coordinate { x, y } => {
                 let (.., s) = self.metrics(tab_id).await.ok()?;
-                self.js(tab_id, &format!("__edwin.describeAt({}, {})", x / s, y / s))
-                    .await
-                    .ok()
+                self.at_point(tab_id, x / s, y / s, "describeAt").await.ok()
             }
         };
         d.filter(|d| !d.is_null())
+    }
+
+    /// For a ref: the element a click at its point would land on, which may
+    /// be a control nested inside it (an icon button in a card).
+    async fn hit_target(&mut self, tab_id: Option<&str>, target: &Value) -> Option<Value> {
+        let Target::Ref { r } = parse_target(target)? else {
+            return None;
+        };
+        let v = self
+            .js(tab_id, &format!("__edwin.point({})", json!(r)))
+            .await
+            .ok()?;
+        if v["hit"] != json!(true) {
+            return None;
+        }
+        let (x, y) = (v["x"].as_f64()?, v["y"].as_f64()?);
+        self.at_point(tab_id, x, y, "describeAt")
+            .await
+            .ok()
+            .filter(|d| !d.is_null())
     }
 
     // -----------------------------------------------------------------------
@@ -1211,11 +1349,7 @@ impl Browser {
             .ok()
             .map(|t| t.session_id.clone());
         let result = self.run(name, input, tab_id.as_deref()).await;
-        let dialogs = if matches!(result, Ok(Step::Tabs(_))) {
-            vec![]
-        } else {
-            self.cdp.take_dialogs()
-        };
+        let dialogs = self.cdp.take_dialogs();
         let mut out = match result {
             Err(e) => {
                 let _ = self.sync_tabs().await;
@@ -1241,7 +1375,6 @@ impl Browser {
                 // The browser shows a tab the page opened: follow it.
                 if let Some(last) = opened.last() {
                     self.active = Some(last.clone());
-                    self.front = Some(last.clone());
                 }
                 let mut content = vec![];
                 if let Some(t) = &text {
@@ -1401,11 +1534,7 @@ impl Browser {
                     .point(tab_id, &to, true)
                     .await
                     .map_err(|e| anyhow!(e))?;
-                if self
-                    .js(tab_id, &format!("__edwin.secretAt({x1}, {y1})"))
-                    .await?
-                    == json!(true)
-                {
+                if self.at_point(tab_id, x1, y1, "secretAt").await? == json!(true) {
                     bail!(
                         "Error: Dropping onto a password, code or card field, or into a frame Edwin cannot inspect, is not allowed. Ask the user with ask_user."
                     );
@@ -1642,6 +1771,9 @@ impl Browser {
                 "Error: Typing into password, one-time code or card fields is not allowed. Ask the user to fill it in themselves with ask_user."
             ),
             Some("frame") => bail!(FRAME_INPUT),
+            Some("shadow") => bail!(
+                "Error: The focused field is inside a closed component Edwin cannot inspect, so it cannot tell whether it is a password or card field and did not type there. Ask the user to fill it in themselves with ask_user."
+            ),
             _ => Ok(()),
         }
     }
@@ -1649,7 +1781,7 @@ impl Browser {
     async fn navigate(&mut self, tab_id: Option<&str>, raw: &str) -> Result<Step> {
         let session = self.session(tab_id).await?;
         let idx = self.tab_index(tab_id)?;
-        self.tabs[idx].world = None;
+        self.tabs[idx].recheck = true;
         match raw.trim() {
             "back" | "forward" => {
                 let h = self
@@ -1680,12 +1812,7 @@ impl Browser {
                     .await?;
             }
             url => {
-                let with_scheme = if has_scheme(url) {
-                    url.to_string()
-                } else {
-                    format!("https://{url}")
-                };
-                let parsed = reqwest::Url::parse(&with_scheme)
+                let parsed = reqwest::Url::parse(&with_scheme(url))
                     .map_err(|_| anyhow!("Error: Not a valid URL: {url}"))?;
                 if !matches!(parsed.scheme(), "http" | "https") {
                     bail!("Error: Navigation refused. Only http and https URLs are allowed.");
@@ -1740,6 +1867,15 @@ impl Browser {
             )),
             image: None,
         })
+    }
+}
+
+/// The URL `navigate` opens for what Claude asked: https unless it names a scheme.
+pub fn with_scheme(url: &str) -> String {
+    if has_scheme(url) {
+        url.to_string()
+    } else {
+        format!("https://{url}")
     }
 }
 
@@ -1887,8 +2023,10 @@ fn is_search_field(d: &Value) -> bool {
 /// A `key` call on the focused element `d` (null: none): whether it is
 /// consequential, and whether it activates anything but a search field.
 /// Outside a text field any key but navigation may be a site's shortcut
-/// (Delete, "e", "#"). Keys that move focus before others make the element
-/// that receives them unknown here.
+/// (Delete, "e", "#"). Keys that may move focus before others make the
+/// element that receives them unknown here: in a text field, any key but
+/// text editing before Enter or Space (Escape closing a dialog returns focus
+/// to its opener).
 fn key_risk(seq: &[keys::Chord], repeat: u64, d: &Value) -> (bool, bool) {
     let n = seq.len() * repeat.clamp(1, 100) as usize;
     let all: Vec<&keys::Chord> = seq.iter().cycle().take(n).collect();
@@ -1904,7 +2042,7 @@ fn key_risk(seq: &[keys::Chord], repeat: u64, d: &Value) -> (bool, bool) {
             || all
                 .iter()
                 .rposition(|c| keys::activates(c))
-                .is_some_and(|a| all[..a].iter().any(|c| keys::moves_focus(c)))
+                .is_some_and(|a| all[..a].iter().any(|c| !keys::edits_text(c)))
     } else {
         all.iter()
             .any(|c| !keys::navigation(c) && !keys::activates(c))
@@ -2225,6 +2363,11 @@ mod tests {
         assert_eq!(k("ctrl+a Backspace", 1, &filter), (false, false));
         assert_eq!(k("Tab h u n t e r 2", 1, &filter), (true, true));
         assert_eq!(k("PageDown Enter", 1, &search), (true, true));
+        assert_eq!(k("Escape Enter", 1, &search), (true, true));
+        assert_eq!(k("Escape Space", 1, &filter), (true, true));
+        assert_eq!(k("Enter", 2, &search), (true, true));
+        assert_eq!(k("h i Enter", 1, &search), (false, false));
+        assert_eq!(k("ctrl+a Backspace Enter", 1, &search), (false, false));
     }
 
     #[test]
@@ -2266,6 +2409,11 @@ mod tests {
         assert!(!has_scheme("localhost:3000/x"));
         assert!(!has_scheme("example.com/a:b"));
         assert!(!has_scheme("127.0.0.1:8080"));
+        assert_eq!(
+            with_scheme("example.com/?next=https://a.com"),
+            "https://example.com/?next=https://a.com"
+        );
+        assert_eq!(with_scheme("http://a.com"), "http://a.com");
     }
 
     #[test]

@@ -216,6 +216,24 @@ pub fn chord_enters_text(c: &Chord) -> bool {
     }
 }
 
+/// Keys that only edit the focused field's text: characters, Backspace,
+/// Delete, and select-all, clipboard and undo shortcuts.
+pub fn edits_text(c: &Chord) -> bool {
+    let k = c.key.key.as_str();
+    if c.modifiers & ALT != 0 {
+        return false;
+    }
+    if matches!(k, "Backspace" | "Delete") {
+        return true;
+    }
+    if c.modifiers & (CTRL | META) != 0 {
+        return ["a", "c", "v", "x", "z", "y"]
+            .iter()
+            .any(|s| k.eq_ignore_ascii_case(s));
+    }
+    c.key.text.as_deref().is_some_and(|t| t != "\r")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +268,12 @@ mod tests {
         assert!(!t("Tab Backspace ctrl+a"));
         assert!(access_key(&parse_sequence("alt+s").unwrap()[0]));
         assert!(!access_key(&parse_sequence("alt+Enter").unwrap()[0]));
+        let e = |s: &str| parse_sequence(s).unwrap().iter().all(edits_text);
+        assert!(e("h i Space Backspace Delete ctrl+a ctrl+v"));
+        assert!(!e("Escape"));
+        assert!(!e("Enter"));
+        assert!(!e("ctrl+k"));
+        assert!(!e("Down"));
     }
 
     #[test]
