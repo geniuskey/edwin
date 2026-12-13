@@ -215,3 +215,29 @@ select {
 .quest-meta { flex: none; color: var(--muted); font-size: 11px; text-align: right; }
 .progress { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .progress i { display: block; height: 100%; background: var(--ok); }
+
+/* Instant results */
+.results { display: flex; flex-direction: column; gap: 2px; }
+.result {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+  padding: 7px 10px; border-radius: 8px; cursor: pointer; border: 1px solid transparent;
+}
+.result:hover { background: var(--panel); }
+.result.selected { background: var(--panel); border-color: var(--accent); }
+.r-icon {
+  flex: none; width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center;
+  background: var(--panel-2); color: var(--accent-2); font-size: 14px;
+}
+.r-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.r-text strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.r-sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.r-text mark { background: none; color: var(--accent-2); text-decoration: underline; text-underline-offset: 2px; }
+.r-keys { flex: none; color: var(--muted); font-size: 12px; }
+.r-acts { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; padding-left: 38px; }
+.r-act {
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px;
+  padding: 2px 8px; border-radius: 6px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center;
+}
+.r-act:hover { border-color: var(--accent); }
+.r-act kbd { font-size: 10px; }
+.results .hint { padding: 4px 10px; }

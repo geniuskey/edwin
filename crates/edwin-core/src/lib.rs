@@ -11,6 +11,7 @@ pub mod guide;
 mod guide_job;
 pub mod intent;
 pub mod jobs;
+pub mod launcher;
 pub mod llm;
 pub mod model;
 pub mod period;

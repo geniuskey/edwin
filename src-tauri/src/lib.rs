@@ -3,6 +3,7 @@
 
 use edwin_core::CancellationToken;
 use edwin_core::context::TokenSource;
+use edwin_core::launcher::{OpenWith, RepoHit, RepoIndex};
 use edwin_core::model::{Job, JobStatus, Response};
 use edwin_core::settings::{KeyringStore, Secret, Settings};
 use edwin_core::{Context, EventSink, JobManager};
@@ -33,6 +34,7 @@ struct AppState {
     /// Opened by hand: show the launcher once its page has loaded.
     show_on_load: AtomicBool,
     hotkey: Mutex<Option<String>>,
+    repos: Arc<RepoIndex>,
 }
 
 struct TauriSink {
@@ -163,7 +165,88 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     result
 }
 
+/// Rescan repositories in the background; tell the UI when done.
+fn refresh_repos(app: &AppHandle, max_age: std::time::Duration) {
+    let state = app.state::<AppState>();
+    let roots = state.jobs.context().settings().roots();
+    let app = app.clone();
+    state.repos.refresh(roots, max_age, move || {
+        let _ = app.emit("repos-indexed", ());
+    });
+}
+
 // ---- commands -------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchResult {
+    repos: Vec<RepoHit>,
+    /// The first scan is still running.
+    indexing: bool,
+}
+
+#[tauri::command]
+fn launcher_search(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    query: String,
+) -> SearchResult {
+    refresh_repos(&app, std::time::Duration::from_secs(300));
+    SearchResult {
+        repos: state.repos.search(query.trim(), 8),
+        indexing: state.repos.indexing(),
+    }
+}
+
+/// Open a found repository: "editor", "terminal", "folder" or "web".
+#[tauri::command]
+async fn launcher_open(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    path: String,
+    with: String,
+) -> Result<String, String> {
+    let repo = state
+        .repos
+        .get(&path)
+        .ok_or("목록에 없는 저장소입니다. 다시 검색하세요.")?;
+    let shell = &state.jobs.context().shell;
+    let open_with = async |w: OpenWith| {
+        match edwin_core::launcher::open_with(&repo.path, w, shell.path().as_ref()) {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                // Installed after Edwin started: read PATH again.
+                shell.refresh().await;
+                edwin_core::launcher::open_with(&repo.path, w, shell.path().as_ref())
+            }
+        }
+    };
+    let opened = match with.as_str() {
+        "editor" => open_with(OpenWith::Editor).await?,
+        "terminal" => open_with(OpenWith::Terminal).await?,
+        "folder" => {
+            app.opener()
+                .open_path(repo.path.display().to_string(), None::<&str>)
+                .map_err(|e| e.to_string())?;
+            "탐색기".into()
+        }
+        "web" => {
+            let url = repo
+                .remote
+                .as_deref()
+                .and_then(edwin_core::launcher::web_url)
+                .ok_or("원격 저장소 주소가 없습니다")?;
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| e.to_string())?;
+            "브라우저".into()
+        }
+        other => return Err(format!("알 수 없는 열기 방식: {other}")),
+    };
+    state.repos.record_open(&repo.path);
+    hide_launcher(&app);
+    Ok(opened)
+}
 
 #[tauri::command]
 async fn submit_request(state: tauri::State<'_, AppState>, text: String) -> Result<String, String> {
@@ -273,6 +356,7 @@ fn save_settings(
 ) -> Result<(), String> {
     edwin_core::llm::parse_headers(&settings.llm.headers).map_err(|e| format!("추가 헤더: {e}"))?;
     let hotkey_changed = state.hotkey.lock().unwrap().as_deref() != Some(settings.hotkey.as_str());
+    let roots_changed = state.jobs.context().settings().scan_roots != settings.scan_roots;
     if hotkey_changed {
         register_hotkey(&app, &settings.hotkey)?;
     }
@@ -280,7 +364,11 @@ fn save_settings(
         .jobs
         .context()
         .save_settings(settings)
-        .map_err(|e| format!("설정을 저장할 수 없습니다: {e}"))
+        .map_err(|e| format!("설정을 저장할 수 없습니다: {e}"))?;
+    if roots_changed {
+        refresh_repos(&app, std::time::Duration::ZERO);
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -562,7 +650,9 @@ pub fn run() {
                 focused_since_show: AtomicBool::new(false),
                 show_on_load: AtomicBool::new(!std::env::args().any(|a| a == AUTOSTART_ARG)),
                 hotkey: Mutex::new(None),
+                repos: RepoIndex::new(Some(config_dir.join("launcher-usage.json"))),
             });
+            refresh_repos(&handle, std::time::Duration::ZERO);
 
             build_tray(&handle)?;
             if first_run && !cfg!(debug_assertions) {
@@ -584,7 +674,11 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Finished {
                 let app = webview.app_handle();
-                if app.state::<AppState>().show_on_load.swap(false, Ordering::SeqCst) {
+                if app
+                    .state::<AppState>()
+                    .show_on_load
+                    .swap(false, Ordering::SeqCst)
+                {
                     show_launcher(app);
                 }
             }
@@ -615,6 +709,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             submit_request,
+            launcher_search,
+            launcher_open,
             list_guides,
             start_guide,
             list_jobs,

@@ -15,7 +15,7 @@
           type="text"
           autocomplete="off"
           spellcheck="false"
-          placeholder="무엇을 맡길까요? 예: 이 PC에서 FolderAI를 빌드할 수 있게 준비해줘"
+          placeholder="저장소 이름을 찾거나, 할 일을 맡기세요"
           aria-label="요청"
         />
         <button id="submit" class="icon-btn" title="실행 (Enter)" aria-label="실행">↵</button>
@@ -23,6 +23,8 @@
       </header>
 
       <main id="main">
+        <section id="results" class="results" role="listbox" aria-label="검색 결과" hidden></section>
+
         <section id="examples" class="examples" hidden>
           <p class="muted">이렇게 요청해 보세요</p>
           <button class="chip" data-example="이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.">이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.</button>

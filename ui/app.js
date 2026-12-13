@@ -8,6 +8,7 @@ const { listen } = window.__TAURI__.event;
 const $ = (sel) => document.querySelector(sel);
 const jobsEl = $("#jobs");
 const input = $("#request");
+const resultsEl = $("#results");
 
 const state = {
   jobs: new Map(), // id -> job
@@ -64,7 +65,7 @@ function toast(msg) {
 // ---- rendering ------------------------------------------------------------
 
 function renderAll() {
-  $("#examples").hidden = state.order.length > 0 || !$("#settings").hidden;
+  $("#examples").hidden = state.order.length > 0 || !$("#settings").hidden || !resultsEl.hidden;
   const existing = new Map([...jobsEl.querySelectorAll(".job")].map((el) => [el.dataset.id, el]));
   for (const [id, el] of existing) if (!state.jobs.has(id)) el.remove();
   let prev = null;
@@ -392,6 +393,7 @@ async function submit() {
   state.historyPos = -1;
   state.expanded = id;
   input.value = "";
+  clearResults();
   showJobs();
 }
 
@@ -525,13 +527,18 @@ function toastOk(msg) {
 
 let warmedAt = 0;
 input.addEventListener("input", () => {
-  if (!input.value.trim() || Date.now() - warmedAt < 60000) return;
+  state.historyPos = -1;
+  search();
+  // A sentence may be a web task: start the browser early.
+  if (!/\S\s+\S/.test(input.value) || Date.now() - warmedAt < 60000) return;
   warmedAt = Date.now();
   invoke("warm_browser").catch(() => {});
 });
 
 input.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.isComposing) {
+  if (e.isComposing) return;
+  if (!resultsEl.hidden && state.historyPos < 0 && resultKey(e)) return;
+  if (e.key === "Enter") {
     e.preventDefault();
     submit();
   } else if (e.key === "ArrowUp" && (!input.value.trim() || state.historyPos >= 0)) {
@@ -545,6 +552,169 @@ input.addEventListener("keydown", (e) => {
     input.value = state.historyPos >= 0 ? state.history[state.historyPos] : "";
     e.preventDefault();
   }
+});
+
+// ---- instant results --------------------------------------------------------
+
+const res = { query: "", items: [], sel: 0, seq: 0, indexing: false, note: "" };
+const REPO_ACTIONS = [
+  { with: "editor", label: "편집기에서 열기", key: "Enter" },
+  { with: "terminal", label: "터미널", key: "Ctrl+Enter" },
+  { with: "folder", label: "탐색기", key: "Shift+Enter" },
+  { with: "web", label: "웹에서 보기", key: "Ctrl+G", web: true },
+  { with: "copy", label: "경로 복사", key: "Ctrl+Shift+C" },
+  { with: "setup", label: "빌드 준비", key: "Ctrl+B" },
+];
+
+async function search() {
+  const query = input.value.trim();
+  const seq = ++res.seq;
+  if (!query) return clearResults();
+  let r = { repos: [], indexing: false };
+  try {
+    r = await invoke("launcher_search", { query });
+  } catch {}
+  if (seq !== res.seq) return;
+  const ask = { type: "ask", text: query };
+  const repos = r.repos.map((x) => ({ type: "repo", ...x }));
+  // A sentence is a request; a single word is more likely a name.
+  res.items = /\s/.test(query) || !repos.length ? [ask, ...repos] : [...repos, ask];
+  if (res.query !== query) {
+    res.sel = 0;
+    res.note = "";
+  }
+  res.query = query;
+  res.indexing = r.indexing;
+  showResults();
+}
+
+function clearResults() {
+  res.seq++;
+  Object.assign(res, { query: "", items: [], sel: 0, note: "" });
+  showResults();
+}
+
+function showResults() {
+  const settingsOpen = !$("#settings").hidden;
+  const on = !!res.query && !settingsOpen;
+  resultsEl.hidden = !on;
+  jobsEl.hidden = on || settingsOpen;
+  renderAll();
+  if (!on) return;
+  resultsEl.innerHTML =
+    res.items.map((it, i) => resultItem(it, i, i === res.sel)).join("") +
+    (res.note ? `<p class="hint error">${esc(res.note)}</p>` : "") +
+    (res.indexing ? `<p class="hint">저장소를 찾는 중입니다…</p>` : "");
+  resultsEl.querySelector(".result.selected")?.scrollIntoView({ block: "nearest" });
+}
+
+function marked(name, idx) {
+  const on = new Set(idx);
+  return Array.from(name)
+    .map((c, i) => (on.has(i) ? `<mark>${esc(c)}</mark>` : esc(c)))
+    .join("");
+}
+
+function resultItem(it, i, selected) {
+  const cls = `result${selected ? " selected" : ""}`;
+  if (it.type === "ask") {
+    return `
+      <div class="${cls}" role="option" data-i="${i}" aria-selected="${selected}">
+        <span class="r-icon">✦</span>
+        <span class="r-text"><strong>Edwin에게 맡기기</strong><span class="r-sub">${esc(it.text)}</span></span>
+        ${selected ? `<span class="r-keys"><kbd>Enter</kbd></span>` : ""}
+      </div>`;
+  }
+  const acts = REPO_ACTIONS.filter((a) => !a.web || it.webUrl);
+  return `
+    <div class="${cls}" role="option" data-i="${i}" aria-selected="${selected}">
+      <span class="r-icon">⎇</span>
+      <span class="r-text"><strong>${marked(it.name, it.highlight)}</strong><span class="r-sub">${esc(it.dir)}</span></span>
+      ${selected ? "" : `<span class="r-keys">저장소</span>`}
+      ${
+        selected
+          ? `<div class="r-acts">${acts
+              .map((a) => `<button class="r-act" data-with="${a.with}">${a.label} <kbd>${a.key}</kbd></button>`)
+              .join("")}</div>`
+          : ""
+      }
+    </div>`;
+}
+
+/// Handle a key for the result list; true when it was used.
+function resultKey(e) {
+  const n = res.items.length;
+  if (!n) return false;
+  const k = e.key.toLowerCase();
+  let how = null;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    res.sel = (res.sel + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+    showResults();
+    return true;
+  }
+  if (e.key === "Enter") how = e.ctrlKey ? "terminal" : e.shiftKey ? "folder" : "editor";
+  else if (e.ctrlKey && e.shiftKey && k === "c") how = "copy";
+  else if (e.ctrlKey && !e.shiftKey && k === "g") how = "web";
+  else if (e.ctrlKey && !e.shiftKey && k === "b") how = "setup";
+  if (!how) return false;
+  e.preventDefault();
+  activate(how);
+  return true;
+}
+
+async function activate(how, index = res.sel) {
+  // Results may lag behind fast typing: act on what is in the box.
+  if (res.query !== input.value.trim()) {
+    await search();
+    index = res.sel;
+  }
+  const it = res.items[index];
+  if (!it) return;
+  if (it.type === "ask") return how === "editor" ? submit() : undefined;
+  res.note = "";
+  if (how === "copy") {
+    try {
+      await navigator.clipboard.writeText(it.path);
+      flash("경로를 복사했습니다");
+    } catch (e) {
+      res.note = `복사하지 못했습니다: ${e}`;
+      showResults();
+    }
+    return;
+  }
+  if (how === "setup") {
+    input.value = `이 PC에서 ${it.name}를 빌드할 수 있게 준비해줘.`;
+    return submit();
+  }
+  if (how === "web" && !it.webUrl) return;
+  try {
+    await invoke("launcher_open", { path: it.path, with: how });
+    input.value = "";
+    clearResults();
+  } catch (e) {
+    res.note = String(e);
+    showResults();
+  }
+}
+
+function flash(msg) {
+  const el = document.createElement("p");
+  el.className = "hint";
+  el.textContent = msg;
+  resultsEl.append(el);
+  setTimeout(() => el.remove(), 2000);
+}
+
+resultsEl.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus in the box
+resultsEl.addEventListener("click", (e) => {
+  const row = e.target.closest(".result");
+  if (!row) return;
+  const i = Number(row.dataset.i);
+  const act = e.target.closest("[data-with]");
+  if (act) return activate(act.dataset.with, i);
+  res.sel = i;
+  activate("editor", i);
 });
 $("#submit").addEventListener("click", submit);
 
@@ -602,13 +772,13 @@ $("#open-guides-dir").addEventListener("click", () => state.guidesDir && call("o
 
 function showJobs() {
   $("#settings").hidden = true;
-  jobsEl.hidden = false;
-  renderAll();
+  showResults();
   input.focus();
 }
 
 async function showSettings() {
   jobsEl.hidden = true;
+  resultsEl.hidden = true;
   $("#examples").hidden = true;
   $("#settings").hidden = false;
   $("#settings-msg").textContent = "";
@@ -833,10 +1003,15 @@ async function reload() {
 
 listen("job-updated", (e) => upsert(e.payload));
 listen("jobs-cleared", reload);
+listen("repos-indexed", () => res.query && search());
 listen("launcher-shown", async () => {
   await reload();
   loadGuides();
-  if ($("#settings").hidden) input.focus();
+  if (res.query) search();
+  if ($("#settings").hidden) {
+    input.focus();
+    input.select();
+  }
 });
 
 (async () => {
