@@ -238,7 +238,7 @@
     return out.join(" ");
   };
   const SECRET = /\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)/i;
-  const SECRET_NAME = /(?<![a-z])(pass(word|wd|code|phrase)?|pwd|otp|cvc|cvv|csc|pin)(?![a-z])|card.?num|one.?time|비밀번호|인증\s*번호|보안\s*코드|카드\s*번호/;
+  const SECRET_NAME = /(?<![a-z])(pass(word|wd|code|phrase)?|pwd|pw|otp|cvc|cvv|csc|pin)(?![a-z])|card.?num|one.?time|비밀번호|인증\s*번호|보안\s*코드|카드\s*번호/;
   const TEXT_LIKE = (t) => !["button", "submit", "reset", "checkbox", "radio", "image", "file", "hidden", "range", "color"].includes(t);
   // Fields once seen as password fields stay secret after a "show password" toggle.
   const wasSecret = new WeakSet();
@@ -263,6 +263,10 @@
     if (!el || !["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(el.tagName)) return false;
     try { return !el.contentDocument; } catch (_) { return true; }
   };
+  // Focus inside a closed shadow root leaves its host focused, though the
+  // host itself cannot take focus.
+  const shadowFocus = (el) => !!el && !el.shadowRoot && el.tabIndex < 0 && !el.hasAttribute("tabindex") && !el.isContentEditable && el.tagName !== "DIALOG";
+  const submits = (n) => (n.tagName === "BUTTON" && (n.getAttribute("type") || "submit").toLowerCase() === "submit") || (n.tagName === "INPUT" && ["submit", "image"].includes((n.type || "").toLowerCase()));
   const describe = (el) => {
     if (!el || el.nodeType !== 1) return null;
     const form = el.form?.nodeType === 1 ? el.form : closest(el, "form");
@@ -276,7 +280,9 @@
     const hosts = hostLabels(target);
     // A plain element's text is not a control's name: only its own words count.
     const label = (clickable || editable ? name(target) : ownText(el)).trim() || hosts;
-    const method = form ? (form.getAttribute("method") || "").toLowerCase() : null;
+    // A submit button's formmethod overrides the form's; Enter submits with the default button.
+    const submitter = submits(target) ? target : editable && form?.elements ? [...form.elements].find(submits) : null;
+    const method = form ? (submitter?.getAttribute("formmethod") || form.getAttribute("method") || "").toLowerCase() : null;
     const searchy = (n) => (n.type || "").toLowerCase() === "search" || role(n) === "searchbox" || /search|검색|query|keyword|^q$/i.test(`${n.name || ""} ${n.id || ""} ${n.getAttribute("aria-label") || ""} ${n.placeholder || ""}`);
     return {
       role: crl,
@@ -295,7 +301,7 @@
       // "" when the form names no method: scripts often send it as a POST.
       formMethod: method,
       formSearch: form ? !!closest(form, "[role=search]") || !!form.querySelector("input[type=search]") || (method !== "post" && !form.querySelector("input[type=password], textarea") && [...form.querySelectorAll("input")].some((i) => TEXT_LIKE((i.type || "").toLowerCase()) && searchy(i))) : false,
-      isSubmit: (target.tagName === "BUTTON" && (target.getAttribute("type") || "submit") === "submit" && !!(target.form || closest(target, "form"))) || (target.tagName === "INPUT" && ["submit", "image"].includes((target.type || "").toLowerCase())),
+      isSubmit: submits(target) && (target.tagName !== "BUTTON" || !!(target.form || closest(target, "form"))),
       searchy: searchy(el),
     };
   };
@@ -320,6 +326,13 @@
   const within = (el, n) => {
     for (; n; n = n.nodeType === 11 ? n.host : n.nodeType === 9 ? n.defaultView?.frameElement : n.parentNode) if (n === el) return true;
     return false;
+  };
+  // `n`: the node the browser hit-tested at (x, y), which can lie in a closed
+  // shadow root; trusted only where it sits inside what elementAt finds.
+  const hitAt = (x, y, n) => {
+    const at = elementAt(x, y);
+    const el = n?.nodeType === 1 ? n : n?.parentElement;
+    return el && at && within(at, el) ? el : at;
   };
 
   // Deepest focused element, through shadow roots and same-origin frames.
@@ -373,10 +386,15 @@
       return { x, y, hit: h.ok, why, desc: describe(el) };
     },
     describeRef: (r) => describe(resolve(r)),
-    describeAt: (x, y) => describe(elementAt(x, y)),
-    describeFocused: () => describe(focused()),
-    secretAt: (x, y) => { const el = elementAt(x, y); return !!el && (secret(el) || opaque(el)); },
-    focusedSecret: () => { const f = focused(); return !f ? "" : opaque(f) ? "frame" : secret(f) ? "password" : ""; },
+    describeAt: (x, y, n) => describe(hitAt(x, y, n)),
+    describeFocused: () => {
+      const f = focused();
+      const d = describe(f);
+      if (d && shadowFocus(f)) d.opaque = true;
+      return d;
+    },
+    secretAt: (x, y, n) => { const el = hitAt(x, y, n); return !!el && (secret(el) || opaque(el)); },
+    focusedSecret: () => { const f = focused(); return !f ? "" : opaque(f) ? "frame" : shadowFocus(f) ? "shadow" : secret(f) ? "password" : ""; },
     scrollAt(x, y, dx, dy) {
       let el = elementAt(x, y);
       while (el && el.nodeType === 1) {

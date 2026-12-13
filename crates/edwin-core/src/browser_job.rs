@@ -3,7 +3,7 @@
 //! (sending, posting, buying, submitting) wait for the user's confirmation,
 //! checked here before each call.
 
-use crate::browser::{Browser, Preview, describe_call, tools};
+use crate::browser::{Browser, Preview, describe_call, tools, with_scheme};
 use crate::jobs::{JobCtx, JobError, JobResultT};
 use crate::llm::{self, ApiError, LlmConfig};
 use crate::model::*;
@@ -217,7 +217,13 @@ async fn agent_loop(
             })
             .collect();
 
-        let mut assistant = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+        // Null content is only valid alongside tool calls.
+        let content = if text.is_empty() && !calls.is_empty() {
+            Value::Null
+        } else {
+            json!(text)
+        };
+        let mut assistant = json!({"role": "assistant", "content": content});
         if !calls.is_empty() {
             assistant["tool_calls"] = calls
                 .iter()
@@ -317,7 +323,10 @@ async fn agent_loop(
                     .to_string();
                 let login = args["reason"] == "login";
                 if login {
-                    let _ = browser.bring_to_front().await;
+                    tokio::select! {
+                        _ = browser.bring_to_front() => {}
+                        _ = jc.cancel.cancelled() => return Err(JobError::Cancelled),
+                    }
                 }
                 let answer = jc.ask(Prompt::Ask { question, login }).await?;
                 let text = match answer {
@@ -381,7 +390,10 @@ async fn browser_action(
     skill: Option<&Skill>,
     run: &mut Run,
 ) -> JobResultT<ActionResult> {
-    let mut preview = browser.preview(name, input).await;
+    let mut preview = tokio::select! {
+        p = browser.preview(name, input) => p,
+        _ = jc.cancel.cancelled() => return Err(JobError::Cancelled),
+    };
     run.action_seq += 1;
     let step_id = format!("act-{}", run.action_seq);
     let kind = if preview.consequential {
@@ -654,12 +666,7 @@ fn gate(
             && let Some(url) = input["url"].as_str()
             && !matches!(url, "back" | "forward" | "reload")
         {
-            let full = if url.contains("://") {
-                url.to_string()
-            } else {
-                format!("https://{url}")
-            };
-            let host = reqwest::Url::parse(&full)
+            let host = reqwest::Url::parse(&with_scheme(url))
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string))
                 .unwrap_or_default();

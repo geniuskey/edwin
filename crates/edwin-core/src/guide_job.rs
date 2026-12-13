@@ -133,7 +133,7 @@ async fn tour(
 
     loop {
         jc.check_cancel()?;
-        if !browser.is_alive() || !browser.has_pages().await {
+        if !browser.is_alive() || !or_cancel(jc, browser.has_pages()).await? {
             jc.update(|j| j.summary = Some("브라우저 창이 닫혀 가이드를 끝냈습니다".into()));
             return Err(JobError::Cancelled);
         }
@@ -145,25 +145,31 @@ async fn tour(
                 s.detail = Some("진행 중".into());
             });
         }
-        if let Ok(Some(previous)) = browser.follow_visible_tab().await {
-            let _ = browser
-                .eval_isolated_in(
+        if let Ok(Some(previous)) = or_cancel(jc, browser.follow_visible_tab()).await? {
+            let _ = or_cancel(
+                jc,
+                browser.eval_isolated_in(
                     &previous,
                     "globalThis.__edwinGuide && __edwinGuide.remove()",
-                )
-                .await;
+                ),
+            )
+            .await?;
         }
 
         let celebrating = celebrate_until.is_some();
         let tick = json!({"key": key, "idx": idx, "vars": vars, "celebrate": celebrating});
         let expr =
             format!("globalThis.__edwinGuide ? __edwinGuide.tick({tick}) : ({{needLoad: true}})");
-        let mut r = browser.eval_isolated(&expr).await.unwrap_or(Value::Null);
+        let mut r = or_cancel(jc, browser.eval_isolated(&expr))
+            .await?
+            .unwrap_or(Value::Null);
         if r["needLoad"] == true {
-            r = browser
-                .eval_isolated(&format!("{load}__edwinGuide.tick({tick})"))
-                .await
-                .unwrap_or(Value::Null);
+            r = or_cancel(
+                jc,
+                browser.eval_isolated(&format!("{load}__edwinGuide.tick({tick})")),
+            )
+            .await?
+            .unwrap_or(Value::Null);
         }
         if let Some(v) = r["vars"].as_object() {
             for (k, val) in v {
@@ -236,7 +242,8 @@ async fn tour(
                             .as_deref()
                             .and_then(|u| goto_url(u, &vars, &guide.start))
                         {
-                            browser.execute("navigate", &json!({"url": url})).await;
+                            or_cancel(jc, browser.execute("navigate", &json!({"url": url})))
+                                .await?;
                         }
                     }
                     _ => {}
@@ -270,6 +277,13 @@ async fn tour(
     }
 
     Ok(format!("‘{}’ 가이드를 끝까지 마쳤습니다", guide.title))
+}
+
+async fn or_cancel<T>(jc: &JobCtx, f: impl Future<Output = T>) -> JobResultT<T> {
+    tokio::select! {
+        v = f => Ok(v),
+        _ = jc.cancel.cancelled() => Err(JobError::Cancelled),
+    }
 }
 
 #[cfg(test)]
