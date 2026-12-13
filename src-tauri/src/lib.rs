@@ -326,6 +326,8 @@ struct SettingsView {
     settings: Settings,
     active_hotkey: Option<String>,
     llm_key_stored: bool,
+    /// Where the stored key may be sent, and whether that is the saved API address.
+    llm_key_binding: Option<edwin_core::context::KeyBinding>,
     llm_key_from_env: bool,
     github_token_stored: bool,
     /// The browser web tasks would use with the current setting.
@@ -342,6 +344,7 @@ fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsVi
         settings: ctx.settings(),
         active_hotkey: state.hotkey.lock().unwrap().clone(),
         llm_key_stored: ctx.secrets.get(Secret::LlmApiKey).is_some(),
+        llm_key_binding: ctx.llm_key_binding(None),
         llm_key_from_env: std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty()),
         github_token_stored: ctx.secrets.get(Secret::GitHubToken).is_some(),
         browser_path: edwin_core::browser::find_executable(&ctx.settings().browser)
@@ -482,8 +485,15 @@ fn github_disconnect(state: tauri::State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_llm_key(state: tauri::State<'_, AppState>, key: Option<String>) -> Result<(), String> {
-    state.jobs.context().set_llm_key(key.as_deref())
+fn set_llm_key(
+    state: tauri::State<'_, AppState>,
+    key: Option<String>,
+    base_url: Option<String>,
+) -> Result<(), String> {
+    state
+        .jobs
+        .context()
+        .set_llm_key(key.as_deref(), base_url.as_deref())
 }
 
 /// Send a short request with the saved LLM settings; returns a status line.
@@ -681,6 +691,7 @@ pub fn run() {
                 let _ = settings.save(&settings_path);
             }
             let hotkey = settings.hotkey.clone();
+            let settings_ok = settings_problem.is_none();
             if let Some(problem) = settings_problem {
                 let _ = handle
                     .notification()
@@ -702,6 +713,9 @@ pub fn run() {
                 .with_skills_dir(config_dir.join("skills"))
                 .with_guides_dir(config_dir.join("guides")),
             );
+            if !first_run && settings_ok {
+                let _ = ctx.migrate_key_origin();
+            }
             let jobs = JobManager::new(
                 ctx,
                 Arc::new(TauriSink {

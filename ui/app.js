@@ -506,7 +506,7 @@ jobsEl.addEventListener("click", async (e) => {
       const settings = { ...v.settings, llm: { ...v.settings.llm, baseUrl: url || v.settings.llm.baseUrl, model: model || v.settings.llm.model } };
       const warning = await call("save_settings", { settings });
       if (warning) toast(warning);
-      if (key) await call("set_llm_key", { key });
+      if (key) await call("set_llm_key", { key, baseUrl: settings.llm.baseUrl });
       await respond(id, { type: "retry" });
       break;
     }
@@ -873,8 +873,11 @@ async function showSettings() {
     ? `사용할 브라우저: ${v.browserPath}`
     : "브라우저를 찾지 못했습니다. Edge나 Chrome을 설치하거나 경로를 직접 지정하세요.";
   $("#browser-profile").textContent = v.browserProfile;
+  const binding = v.llmKeyBinding;
   $("#llm-key-state").textContent = v.llmKeyStored
-    ? "API 키가 저장되어 있습니다."
+    ? binding && !binding.sentToBase
+      ? `API 키가 저장되어 있지만 ${binding.origin || "다른 주소"}에만 보냅니다. 지금 주소에 쓰려면 키를 다시 저장하세요.`
+      : "API 키가 저장되어 있습니다."
     : v.llmKeyFromEnv
       ? "환경 변수 OPENAI_API_KEY를 사용합니다."
       : "저장된 API 키가 없습니다. 키가 필요 없는 서버(로컬 모델 등)면 비워 두세요.";
@@ -999,7 +1002,7 @@ $("#gh-disconnect").addEventListener("click", async () => {
   refreshGitHub();
 });
 $("#llm-key-save").addEventListener("click", async () => {
-  await call("set_llm_key", { key: $("#llm-key").value });
+  await call("set_llm_key", { key: $("#llm-key").value, baseUrl: $("#llm-url").value.trim() });
   $("#llm-key").value = "";
   showSettings();
 });
