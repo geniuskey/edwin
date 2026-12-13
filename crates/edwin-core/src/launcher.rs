@@ -34,6 +34,7 @@ struct State {
     repos: Vec<LocalRepo>,
     scanned_at: Option<Instant>,
     scanning: bool,
+    rescan: Option<Vec<PathBuf>>,
     usage: HashMap<String, Usage>,
 }
 
@@ -88,22 +89,37 @@ impl RepoIndex {
             let fresh = s
                 .scanned_at
                 .is_some_and(|t| !max_age.is_zero() && t.elapsed() < max_age);
-            if s.scanning || fresh {
+            if s.scanning {
+                // The running scan may use old roots: scan again when it ends.
+                if max_age.is_zero() {
+                    s.rescan = Some(roots);
+                }
+                return;
+            }
+            if fresh {
                 return;
             }
             s.scanning = true;
         }
         let me = self.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(move || me.scan_until_current(roots, done));
+    }
+
+    fn scan_until_current(&self, mut roots: Vec<PathBuf>, done: impl FnOnce()) {
+        loop {
             let found = repos::scan(&roots);
-            {
-                let mut s = me.state.lock().unwrap();
-                s.repos = found;
-                s.scanned_at = Some(Instant::now());
-                s.scanning = false;
+            let mut s = self.state.lock().unwrap();
+            s.repos = found;
+            s.scanned_at = Some(Instant::now());
+            match s.rescan.take() {
+                Some(next) => roots = next,
+                None => {
+                    s.scanning = false;
+                    break;
+                }
             }
-            done();
-        });
+        }
+        done();
     }
 
     pub fn get(&self, path: &str) -> Option<LocalRepo> {
@@ -454,6 +470,22 @@ mod tests {
         assert!(match_repo(&r, "오늘 날씨 알려줘").is_none());
         let checkout = repo("checkout", Some("git@github.com:me/FolderAI.git"));
         assert!(match_repo(&checkout, "folderai").is_some());
+    }
+
+    #[test]
+    fn refresh_during_a_scan_rescans_with_new_roots() {
+        let tmp = std::env::temp_dir().join(format!("edwin-rescan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("queued").join(".git")).unwrap();
+        let idx = RepoIndex::new(None);
+        idx.state.lock().unwrap().scanning = true;
+        idx.refresh(vec![tmp.clone()], Duration::ZERO, || {});
+        idx.scan_until_current(Vec::new(), || {});
+        let s = idx.state.lock().unwrap();
+        assert!(!s.scanning && s.rescan.is_none());
+        assert_eq!(s.repos.len(), 1);
+        assert_eq!(s.repos[0].name, "queued");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -54,12 +54,12 @@ async function call(cmd, args) {
   }
 }
 
-function toast(msg) {
+function toast(msg, kind = "failure", ms = 6000) {
   const el = document.createElement("div");
-  el.className = "card failure";
+  el.className = `card ${kind}`;
   el.textContent = msg;
-  jobsEl.prepend(el);
-  setTimeout(() => el.remove(), 6000);
+  $("#toasts").append(el);
+  setTimeout(() => el.remove(), ms);
 }
 
 // ---- rendering ------------------------------------------------------------
@@ -571,11 +571,7 @@ jobsEl.addEventListener(
 );
 
 function toastOk(msg) {
-  const el = document.createElement("div");
-  el.className = "card success";
-  el.textContent = msg;
-  jobsEl.prepend(el);
-  setTimeout(() => el.remove(), 3000);
+  toast(msg, "success", 3000);
 }
 
 let warmedAt = 0;
@@ -873,6 +869,14 @@ async function showSettings() {
     ? `사용할 브라우저: ${v.browserPath}`
     : "브라우저를 찾지 못했습니다. Edge나 Chrome을 설치하거나 경로를 직접 지정하세요.";
   $("#browser-profile").textContent = v.browserProfile;
+  renderKeyState(v);
+  $("#version").textContent = `v${v.version}`;
+  $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
+  refreshGitHub();
+  loadModels();
+}
+
+function renderKeyState(v) {
   const binding = v.llmKeyBinding;
   $("#llm-key-state").textContent = v.llmKeyStored
     ? binding && !binding.sentToBase
@@ -881,10 +885,6 @@ async function showSettings() {
     : v.llmKeyFromEnv
       ? "환경 변수 OPENAI_API_KEY를 사용합니다."
       : "저장된 API 키가 없습니다. 키가 필요 없는 서버(로컬 모델 등)면 비워 두세요.";
-  $("#version").textContent = `v${v.version}`;
-  $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
-  refreshGitHub();
-  loadModels();
 }
 
 // ---- LLM model picker: the server's GET /models, or a name typed in.
@@ -1002,13 +1002,19 @@ $("#gh-disconnect").addEventListener("click", async () => {
   refreshGitHub();
 });
 $("#llm-key-save").addEventListener("click", async () => {
-  await call("set_llm_key", { key: $("#llm-key").value, baseUrl: $("#llm-url").value.trim() });
+  const key = $("#llm-key").value.trim();
+  if (!key) {
+    $("#llm-key-state").textContent = "키를 입력하세요";
+    $("#llm-key").focus();
+    return;
+  }
+  await call("set_llm_key", { key, baseUrl: $("#llm-url").value.trim() });
   $("#llm-key").value = "";
-  showSettings();
+  renderKeyState(await call("get_settings"));
 });
 $("#llm-key-clear").addEventListener("click", async () => {
   await call("set_llm_key", { key: null });
-  showSettings();
+  renderKeyState(await call("get_settings"));
 });
 $("#llm-test").addEventListener("click", async () => {
   const el = $("#llm-test-msg");
