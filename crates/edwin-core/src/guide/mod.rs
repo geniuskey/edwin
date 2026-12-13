@@ -181,7 +181,7 @@ fn check_regex(re: &str, what: &str, warnings: &mut Vec<String>) -> Result<(), S
 
 /// "어떻게", "방법", "가이드", "하는 법": the user wants to learn, not to have it done.
 static GUIDANCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(가이드|튜토리얼|tutorial|\bguide|가르쳐|배우|배워|익히|어떻게|방법|는\s*법|법\s*(을\s*)?알려|how\s+to|따라\s*하)")
+    Regex::new(r"(?i)(가이드|튜토리얼|tutorial|\bguide|가르쳐|배우|배워|익히|어떻게|방법|는\s*법|법\s*(을\s*)?알려|how\s+to|따라\s*하|(처음|입문|기초)[^.?!]*(알려|싶|시작))")
         .unwrap()
 });
 
