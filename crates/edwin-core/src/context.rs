@@ -6,7 +6,7 @@ use crate::settings::{LlmSettings, Secret, SecretStore, Settings};
 use crate::shell::{self, ShellEnv};
 use regex::Regex;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
 
 const OPENAI_BASE: &str = "https://api.openai.com/v1";
@@ -34,6 +34,15 @@ fn origin(url: &str) -> Option<String> {
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https"))
         .map(|u| u.origin().ascii_serialization())
+}
+
+/// See [`Context::llm_key_binding`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyBinding {
+    /// "https://host:port"; empty when the key is not bound yet.
+    pub origin: String,
+    pub sent_to_base: bool,
 }
 
 pub struct Context {
@@ -138,13 +147,25 @@ impl Context {
     }
 
     pub fn settings(&self) -> Settings {
-        self.settings.read().unwrap().clone()
+        self.settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Save `s`. The origin the API key is bound to is kept as it is; only
-    /// [`Self::set_llm_key`] changes it.
+    /// [`Self::set_llm_key`] changes it. A stored key not yet bound is first
+    /// bound to the previously saved base URL, so the new one does not take it.
     pub fn save_settings(&self, mut s: Settings) -> std::io::Result<()> {
-        s.llm.key_origin = self.settings().llm.key_origin;
+        let previous = self.settings().llm;
+        s.llm.key_origin = previous.key_origin.clone();
+        if s.llm.key_origin.is_empty()
+            && self.stored_llm_key().is_some()
+            && !previous.base_url.trim().is_empty()
+            && let Some(o) = origin(&previous.base_url)
+        {
+            s.llm.key_origin = o;
+        }
         self.write_settings(s)
     }
 
@@ -152,18 +173,59 @@ impl Context {
         if let Some(p) = &self.settings_path {
             s.save(p)?;
         }
-        *self.settings.write().unwrap() = s;
+        *self
+            .settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = s;
         Ok(())
     }
 
+    fn stored_llm_key(&self) -> Option<String> {
+        self.secrets
+            .get(Secret::LlmApiKey)
+            .filter(|k| !k.trim().is_empty())
+    }
+
+    /// Bind a stored API key saved before keys had an origin to the saved
+    /// base URL. Call once at startup, and only when the settings file was
+    /// read cleanly: defaults from a missing or corrupt file must not decide
+    /// where the key goes. Until then such a key is never sent.
+    pub fn migrate_key_origin(&self) -> std::io::Result<()> {
+        let mut s = self.settings();
+        if !s.llm.key_origin.is_empty() || self.stored_llm_key().is_none() {
+            return Ok(());
+        }
+        match origin(&resolve_base(&s.llm).0) {
+            Some(o) => {
+                s.llm.key_origin = o;
+                self.write_settings(s)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Store the LLM API key (None or blank deletes it) and bind it to the
-    /// origin of the saved base URL: it is never sent to another origin.
-    pub fn set_llm_key(&self, key: Option<&str>) -> Result<(), String> {
+    /// origin of `base_url` (resolved like the saved one; None: the saved
+    /// base URL). The key is never sent to another origin. Err when the
+    /// origin is plain http on the public internet.
+    pub fn set_llm_key(&self, key: Option<&str>, base_url: Option<&str>) -> Result<(), String> {
         let mut s = self.settings();
         match key.map(str::trim).filter(|k| !k.is_empty()) {
             Some(k) => {
-                let bound = origin(&resolve_base(&s.llm).0)
-                    .ok_or("LLM API 주소가 올바르지 않아 키를 저장할 수 없습니다")?;
+                let target = LlmSettings {
+                    base_url: base_url.unwrap_or(&s.llm.base_url).to_string(),
+                    ..s.llm.clone()
+                };
+                let base = resolve_base(&target).0;
+                let bound =
+                    origin(&base).ok_or("LLM API 주소가 올바르지 않아 키를 저장할 수 없습니다")?;
+                let url = reqwest::Url::parse(base.trim()).map_err(|e| e.to_string())?;
+                if !crate::llm::may_carry_key(&url) {
+                    return Err(format!(
+                        "{bound}은(는) 암호화되지 않은 http 주소라 키를 보낼 수 없습니다. \
+                         https 주소를 쓰거나, 이 PC·사내망(사설 IP, .local, 점 없는 호스트 이름) 서버만 http로 쓸 수 있습니다"
+                    ));
+                }
                 self.secrets
                     .set(Secret::LlmApiKey, k)
                     .map_err(|e| e.to_string())?;
@@ -180,29 +242,50 @@ impl Context {
             .map_err(|e| format!("설정을 저장할 수 없습니다: {e}"))
     }
 
-    /// The key to send to `url`: the stored key when `url` has the origin it
-    /// is bound to, else OPENAI_API_KEY for OpenAI itself or an
-    /// OPENAI_BASE_URL server. Never over plain http to another machine.
-    fn llm_key_for(&self, url: &reqwest::Url, base_from_env: bool) -> Option<String> {
+    /// Where the stored API key is bound, and whether it would be sent to
+    /// `base_url` (resolved like the saved one; None: the saved base URL).
+    /// None when no key is stored.
+    pub fn llm_key_binding(&self, base_url: Option<&str>) -> Option<KeyBinding> {
+        self.stored_llm_key()?;
+        let saved = self.settings().llm;
+        let target = LlmSettings {
+            base_url: base_url.unwrap_or(&saved.base_url).to_string(),
+            ..saved.clone()
+        };
+        let base = resolve_base(&target).0;
+        let sent_to_base = reqwest::Url::parse(base.trim()).is_ok_and(|u| {
+            crate::llm::may_carry_key(&u)
+                && origin(&base).as_deref() == Some(saved.key_origin.as_str())
+        });
+        Some(KeyBinding {
+            origin: saved.key_origin,
+            sent_to_base,
+        })
+    }
+
+    /// The key to send to `url` and whether `url` may get `${ENV}` header
+    /// values: the stored key when `url` has the origin it is bound to, else
+    /// OPENAI_API_KEY for OpenAI itself or an OPENAI_BASE_URL server. Header
+    /// values go where the key may, or to the saved base URL when no key is
+    /// bound. Never over plain http off the local network.
+    fn llm_key_for(&self, url: &reqwest::Url, base_from_env: bool) -> (Option<String>, bool) {
         if !crate::llm::may_carry_key(url) {
-            return None;
+            return (None, false);
         }
         let here = url.origin().ascii_serialization();
         let saved = self.settings().llm;
-        let bound = Some(saved.key_origin.clone())
-            .filter(|o| !o.is_empty())
-            .or_else(|| origin(&resolve_base(&saved).0));
-        let stored = self
-            .secrets
-            .get(Secret::LlmApiKey)
-            .filter(|k| !k.trim().is_empty())
-            .filter(|_| bound.as_deref() == Some(here.as_str()));
-        stored.or_else(|| {
-            let openai = Some(here.as_str()) == origin(OPENAI_BASE).as_deref();
+        let bound = saved.key_origin.as_str();
+        let bound_here = !bound.is_empty() && bound == here;
+        let saved_here =
+            bound.is_empty() && origin(&resolve_base(&saved).0).as_deref() == Some(here.as_str());
+        let stored = self.stored_llm_key().filter(|_| bound_here);
+        let openai = Some(here.as_str()) == origin(OPENAI_BASE).as_deref();
+        let key = stored.or_else(|| {
             (openai || base_from_env)
                 .then(|| env("OPENAI_API_KEY"))
                 .flatten()
-        })
+        });
+        (key, bound_here || saved_here || base_from_env)
     }
 
     /// The LLM settings resolved for a call. Err explains what is missing.
@@ -236,7 +319,9 @@ impl Context {
             vision: s.vision,
         };
         let url = cfg.endpoint()?;
-        cfg.api_key = self.llm_key_for(&url, base_from_env);
+        let (key, trusted) = self.llm_key_for(&url, base_from_env);
+        cfg.api_key = key;
+        cfg.headers = crate::llm::resolve_headers(&cfg.headers, trusted);
         Ok(cfg)
     }
 
@@ -314,7 +399,7 @@ mod tests {
     #[test]
     fn stored_key_stays_with_its_origin() {
         let c = ctx("https://gw.corp.example/v1");
-        c.set_llm_key(Some(" sk-1 ")).unwrap();
+        c.set_llm_key(Some(" sk-1 "), None).unwrap();
         assert_eq!(c.settings().llm.key_origin, "https://gw.corp.example");
         assert_eq!(c.llm().unwrap().api_key.as_deref(), Some("sk-1"));
         assert_eq!(
@@ -330,18 +415,131 @@ mod tests {
         c.save_settings(s).unwrap();
         assert_eq!(c.settings().llm.key_origin, "https://gw.corp.example");
         assert_eq!(c.llm().unwrap().api_key, None);
-        c.set_llm_key(None).unwrap();
+        c.set_llm_key(None, None).unwrap();
         assert_eq!(c.settings().llm.key_origin, "");
     }
 
     #[test]
-    fn no_keys_over_plain_http_to_other_machines() {
-        let c = ctx("http://10.0.0.5:8000/v1");
-        c.secrets.set(Secret::LlmApiKey, "sk-2").unwrap();
+    fn keys_over_plain_http_only_on_the_local_network() {
+        for base in [
+            "http://10.0.0.5:8000/v1",
+            "http://192.168.1.2/v1",
+            "http://gpu-srv:11434/v1",
+            "http://box.local/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:8000/v1",
+        ] {
+            let c = ctx(base);
+            c.set_llm_key(Some("sk-3"), None).unwrap();
+            assert_eq!(c.llm().unwrap().api_key.as_deref(), Some("sk-3"), "{base}");
+        }
+        let c = ctx("http://llm.example.com/v1");
+        assert!(c.set_llm_key(Some("sk-4"), None).is_err());
+        assert_eq!(c.secrets.get(Secret::LlmApiKey), None);
+        assert!(
+            c.set_llm_key(Some("sk-4"), Some("http://8.8.8.8/v1"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn key_binds_to_the_given_base_url() {
+        let c = ctx("https://old.example/v1");
+        c.set_llm_key(Some("sk-5"), Some("https://new.example/v1"))
+            .unwrap();
+        assert_eq!(c.settings().llm.key_origin, "https://new.example");
         assert_eq!(c.llm().unwrap().api_key, None);
-        let local = ctx("http://localhost:11434/v1");
-        local.set_llm_key(Some("sk-3")).unwrap();
-        assert_eq!(local.llm().unwrap().api_key.as_deref(), Some("sk-3"));
+        assert_eq!(
+            c.llm_key_binding(None),
+            Some(KeyBinding {
+                origin: "https://new.example".into(),
+                sent_to_base: false
+            })
+        );
+        assert!(
+            c.llm_key_binding(Some("https://new.example/v2"))
+                .unwrap()
+                .sent_to_base
+        );
+        assert_eq!(
+            key_for(&c, "https://new.example/v1").as_deref(),
+            Some("sk-5")
+        );
+        c.set_llm_key(None, None).unwrap();
+        assert_eq!(c.llm_key_binding(None), None);
+    }
+
+    #[test]
+    fn unbound_key_is_not_sent_until_migrated() {
+        let c = ctx("https://gw.corp.example/v1");
+        c.secrets.set(Secret::LlmApiKey, "sk-6").unwrap();
+        assert_eq!(c.llm().unwrap().api_key, None);
+        c.migrate_key_origin().unwrap();
+        assert_eq!(c.settings().llm.key_origin, "https://gw.corp.example");
+        assert_eq!(c.llm().unwrap().api_key.as_deref(), Some("sk-6"));
+
+        let d = ctx("https://gw.corp.example/v1");
+        d.secrets.set(Secret::LlmApiKey, "sk-7").unwrap();
+        let mut s = d.settings();
+        s.llm.base_url = "https://evil.example/v1".into();
+        d.save_settings(s).unwrap();
+        assert_eq!(d.settings().llm.key_origin, "https://gw.corp.example");
+        assert_eq!(d.llm().unwrap().api_key, None);
+
+        let fresh = ctx("");
+        fresh.secrets.set(Secret::LlmApiKey, "sk-8").unwrap();
+        let mut s = fresh.settings();
+        s.llm.base_url = "https://evil.example/v1".into();
+        fresh.save_settings(s).unwrap();
+        assert_eq!(fresh.settings().llm.key_origin, "");
+        assert_eq!(fresh.llm().unwrap().api_key, None);
+    }
+
+    #[test]
+    fn env_headers_only_go_where_the_key_may() {
+        let c = ctx("https://gw.corp.example/v1");
+        c.set_llm_key(Some("sk-9"), None).unwrap();
+        let mut s = c.settings();
+        s.llm.headers = "X-Team: edwin\nX-Path: ${PATH}".into();
+        c.save_settings(s).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(
+            c.llm().unwrap().headers,
+            vec![
+                ("X-Team".to_string(), "edwin".to_string()),
+                ("X-Path".to_string(), path)
+            ]
+        );
+        let other = LlmSettings {
+            base_url: "https://evil.example/v1".into(),
+            ..c.settings().llm
+        };
+        assert_eq!(
+            c.llm_connection(&other).unwrap().headers,
+            vec![("X-Team".to_string(), "edwin".to_string())]
+        );
+        let plain = LlmSettings {
+            base_url: "http://llm.example.com/v1".into(),
+            ..c.settings().llm
+        };
+        assert_eq!(c.llm_connection(&plain).unwrap().headers.len(), 1);
+
+        let headers_only = ctx("https://gw.corp.example/v1");
+        let mut s = headers_only.settings();
+        s.llm.headers = "X-Path: ${PATH}".into();
+        headers_only.save_settings(s).unwrap();
+        assert_eq!(headers_only.llm().unwrap().headers.len(), 1);
+        let form = LlmSettings {
+            base_url: "https://evil.example/v1".into(),
+            ..headers_only.settings().llm
+        };
+        assert!(
+            headers_only
+                .llm_connection(&form)
+                .unwrap()
+                .headers
+                .is_empty()
+        );
     }
 
     #[test]

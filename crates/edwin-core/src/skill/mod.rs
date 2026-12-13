@@ -119,6 +119,8 @@ pub struct Skill {
     pub guide: Option<Guide>,
     /// `meta.keywords`, compiled.
     matchers: Vec<Regex>,
+    /// Problems that do not stop the skill from loading.
+    pub warnings: Vec<String>,
 }
 
 /// A skill as listed in the launcher.
@@ -279,15 +281,23 @@ impl Skill {
             if g.site.is_empty() {
                 g.site = host_of(&g.start).unwrap_or_default();
             }
-            g.validate().map_err(|e| format!("guide.json: {e}"))?;
+            let warnings = g.validate().map_err(|e| format!("guide.json: {e}"))?;
+            self.warnings
+                .extend(warnings.into_iter().map(|w| format!("guide.json: {w}")));
             self.guide = Some(g);
         } else {
             self.guide = None;
         }
-        if !self.meta.keywords.is_empty()
-            && let Some(e) = self.meta.examples.iter().find(|e| !self.picks(e))
-        {
-            return Err(format!("examples의 ‘{e}’가 match 규칙에 맞지 않습니다"));
+        if !self.meta.keywords.is_empty() {
+            if let Some(e) = self.meta.examples.iter().find(|e| !self.matches(e)) {
+                return Err(format!("examples의 ‘{e}’가 match 규칙에 맞지 않습니다"));
+            }
+            if let Some(e) = self.meta.examples.iter().find(|e| !self.picks(e)) {
+                self.warnings.push(format!(
+                    "examples의 ‘{e}’는 배우려는 요청으로 보이지 않아 규칙으로는 이 가이드가 골라지지 않습니다 \
+                     (‘방법’, ‘하는 법’, ‘가이드’처럼 묻거나 LLM이 고르게 하세요)"
+                ));
+            }
         }
         Ok(())
     }
@@ -382,6 +392,7 @@ fn parse(
         references,
         guide,
         matchers: vec![],
+        warnings: vec![],
     };
     skill.validate(folder).map_err(|e| (e, owner))?;
     Ok(skill)
@@ -451,7 +462,7 @@ fn load_folder(dir: &Path, source: Source) -> Result<Skill, (String, Option<Stri
 fn from_legacy_guide(path: &Path) -> Result<Skill, String> {
     let text = read_limited(path, MAX_FILE)?;
     let mut g: Guide = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    g.validate()?;
+    let warnings = g.validate()?;
     let matchers = compile_keywords(&g.keywords)?;
     if g.site.is_empty() {
         g.site = host_of(&g.start).unwrap_or_default();
@@ -471,6 +482,7 @@ fn from_legacy_guide(path: &Path) -> Result<Skill, String> {
         references: vec![],
         guide: Some(g),
         matchers,
+        warnings,
     })
 }
 
@@ -494,9 +506,10 @@ fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Add `s`, replacing a skill of the same name; replacing a built-in one is
-/// reported in `errors` so it is not missed.
-fn add(skills: &mut Vec<Skill>, errors: &mut Vec<String>, s: Skill) {
+/// Add `s`, replacing a skill of the same name; replacing a built-in one and
+/// the skill's warnings are reported in `errors` so they are not missed.
+fn add(skills: &mut Vec<Skill>, errors: &mut Vec<String>, s: Skill, from: &str) {
+    errors.extend(s.warnings.iter().map(|w| format!("{from}: {w}")));
     if s.source != Source::BuiltIn
         && skills
             .iter()
@@ -519,7 +532,7 @@ fn load_dir(skills: &mut Vec<Skill>, errors: &mut Vec<String>, dir: &Path, sourc
             continue;
         }
         match load_folder(&path, source) {
-            Ok(s) => add(skills, errors, s),
+            Ok(s) => add(skills, errors, s, &path.display().to_string()),
             Err((e, Some(o))) => errors.push(format!("{}: {e} (문의: {o})", path.display())),
             Err((e, None)) => errors.push(format!("{}: {e}", path.display())),
         }
@@ -541,7 +554,7 @@ pub fn catalog(dirs: &Dirs) -> (Vec<Skill>, Vec<String>) {
             Some(name),
         )
         .expect("built-in skill");
-        add(&mut skills, &mut errors, s);
+        add(&mut skills, &mut errors, s, name);
     }
     for dir in dirs.team {
         load_dir(&mut skills, &mut errors, dir, Source::Team);
@@ -555,7 +568,7 @@ pub fn catalog(dirs: &Dirs) -> (Vec<Skill>, Vec<String>) {
                 continue;
             }
             match from_legacy_guide(&path) {
-                Ok(s) => add(&mut skills, &mut errors, s),
+                Ok(s) => add(&mut skills, &mut errors, s, &path.display().to_string()),
                 Err(e) => errors.push(format!("{}: {e}", path.display())),
             }
         }
@@ -659,6 +672,24 @@ references/rooms.md를 읽는다.
         assert_eq!(pick("transactions 정리하는 방법 알려줘"), None);
         assert_eq!(pick("새 repo 만드는 법 알려줘"), Some("github-new-repo"));
         assert_eq!(pick("CI를 처음 설정하는 방법"), Some("github-actions"));
+        assert_eq!(pick("네이버 웹사이트에서 예약하는 방법 알려줘"), None);
+        assert_eq!(pick("새 레포트 만드는 법"), None);
+        assert_eq!(pick("엑셀 자동화하는 방법"), None);
+        assert_eq!(pick("GitHub으로 웹사이트 만드는 법"), Some("github-pages"));
+        assert_eq!(
+            pick("깃허브 저장소 자동 배포하는 방법"),
+            Some("github-actions")
+        );
+        assert_eq!(pick("새 레포 만드는 법"), Some("github-new-repo"));
+        assert_eq!(
+            pick("깃허브에 저장소 만드는 거 알려줘"),
+            Some("github-new-repo")
+        );
+        assert_eq!(pick("GitHub Pages 설정 안내해줘"), Some("github-pages"));
+        assert_eq!(
+            pick("Actions 실행 내역 보는 법 알려줘"),
+            Some("github-actions")
+        );
         for s in &skills {
             for e in &s.meta.examples {
                 assert_eq!(pick(e), Some(s.name.as_str()), "{e}");
@@ -815,6 +846,18 @@ references/rooms.md를 읽는다.
             )
             .contains("examples")
         );
+        let ok = |md: &str, guide: &str| {
+            parse(md, Some(guide), Source::User, None, vec![], None).unwrap()
+        };
+        let tour =
+            r#"{"start":"https://x.example/","steps":[{"title":"t","body":"b","page":"/(a)\\1"}]}"#;
+        let s = ok(
+            &base("edwin:\n  kind: guide\n  match: [회의실]\n  examples: [회의실 예약]\n"),
+            tour,
+        );
+        assert_eq!(s.warnings.len(), 2, "{:?}", s.warnings);
+        assert!(s.warnings.iter().any(|w| w.contains("회의실 예약")));
+        assert!(s.warnings.iter().any(|w| w.contains("page")));
         assert!(err(&base("edwin:\n  kind: guide\n"), None).contains("guide.json"));
         assert!(err("---\nname: Bad_Name\ndescription: d\n---\n", None).contains("name"));
         // Standard fields are fine.

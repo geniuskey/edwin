@@ -9,7 +9,7 @@ use crate::skill::Skill;
 use chrono::Local;
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -114,7 +114,11 @@ impl JobManager {
         let cancel = CancellationToken::new();
         let mut removed = vec![];
         {
-            let mut jobs = self.inner.jobs.lock().unwrap();
+            let mut jobs = self
+                .inner
+                .jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             jobs.insert(
                 0,
                 Entry {
@@ -170,7 +174,7 @@ impl JobManager {
         self.inner
             .jobs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .map(|e| e.job.clone())
             .collect()
@@ -180,14 +184,18 @@ impl JobManager {
         self.inner
             .jobs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|e| e.job.id == id)
             .map(|e| e.job.clone())
     }
 
     pub fn respond(&self, id: &str, response: Response) -> Result<(), String> {
-        let mut jobs = self.inner.jobs.lock().unwrap();
+        let mut jobs = self
+            .inner
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let entry = jobs
             .iter_mut()
             .find(|e| e.job.id == id)
@@ -201,7 +209,11 @@ impl JobManager {
     }
 
     pub fn cancel(&self, id: &str) -> bool {
-        let jobs = self.inner.jobs.lock().unwrap();
+        let jobs = self
+            .inner
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match jobs.iter().find(|e| e.job.id == id) {
             Some(e) if !e.job.status.is_finished() => {
                 e.cancel.cancel();
@@ -215,7 +227,7 @@ impl JobManager {
         self.inner
             .jobs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|e| !e.job.status.is_finished())
             .count()
@@ -226,7 +238,7 @@ impl JobManager {
         self.inner
             .jobs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .retain(|e| !e.job.status.is_finished());
     }
 }
@@ -245,7 +257,11 @@ impl JobCtx {
 
     pub fn update(&self, f: impl FnOnce(&mut Job)) {
         let (snapshot, prev) = {
-            let mut jobs = self.inner.jobs.lock().unwrap();
+            let mut jobs = self
+                .inner
+                .jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let Some(e) = jobs.iter_mut().find(|e| e.job.id == self.id) else {
                 return;
             };
@@ -261,7 +277,7 @@ impl JobCtx {
         self.inner
             .jobs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|e| e.job.id == self.id)
             .map(|e| e.job.clone())
@@ -322,7 +338,11 @@ impl JobCtx {
             _ => JobStatus::NeedsInput,
         };
         let resume = {
-            let mut jobs = self.inner.jobs.lock().unwrap();
+            let mut jobs = self
+                .inner
+                .jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let e = jobs
                 .iter_mut()
                 .find(|e| e.job.id == self.id)
@@ -402,7 +422,7 @@ impl JobCtx {
             .inner
             .jobs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter_mut()
             .find(|e| e.job.id == self.id)
         {
@@ -583,5 +603,26 @@ mod tests {
             *sink.removed.lock().unwrap(),
             ["old-29".to_string(), "old-28".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn survives_a_poisoned_lock() {
+        let ctx = Arc::new(Context::new(
+            Settings::default(),
+            None,
+            Arc::new(MemoryStore::default()),
+            std::env::temp_dir(),
+        ));
+        let m = JobManager::new(ctx, Arc::new(Sink::default()));
+        let inner = m.inner.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = inner.jobs.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(m.inner.jobs.is_poisoned());
+        assert!(m.list().is_empty());
+        m.submit("아무 뜻 없는 요청");
+        assert_eq!(m.list().len(), 1);
     }
 }

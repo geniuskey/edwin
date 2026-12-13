@@ -102,7 +102,9 @@ pub struct Guide {
 }
 
 impl Guide {
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    /// Err when the guide cannot be used; otherwise warnings about parts
+    /// only the browser can check.
+    pub(crate) fn validate(&self) -> Result<Vec<String>, String> {
         if self.id.trim().is_empty() || self.title.trim().is_empty() {
             return Err("id와 title이 필요합니다".into());
         }
@@ -113,51 +115,68 @@ impl Guide {
         if !matches!(start.scheme(), "http" | "https") {
             return Err("start는 http 또는 https 주소여야 합니다".into());
         }
+        let mut warnings = vec![];
         for c in &self.capture {
             if let Some(u) = &c.url {
-                check_regex(u, "capture.url")?;
+                check_regex(u, "capture.url", &mut warnings)?;
             }
         }
         for (i, s) in self.steps.iter().enumerate() {
             let at = |e: String| format!("{}번째 단계: {e}", i + 1);
+            let mut w = vec![];
             if let Some(p) = &s.page {
-                check_regex(p, "page").map_err(at)?;
+                check_regex(p, "page", &mut w).map_err(at)?;
             }
             for c in [&s.done, &s.skip].into_iter().flatten() {
-                c.validate().map_err(at)?;
+                c.validate(&mut w).map_err(at)?;
             }
+            warnings.extend(w.into_iter().map(at));
         }
-        Ok(())
+        Ok(warnings)
     }
 }
 
 impl Condition {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, warnings: &mut Vec<String>) -> Result<(), String> {
         if *self == Condition::default() {
             return Err("빈 조건이 있습니다".into());
         }
         if let Some(u) = &self.url {
-            check_regex(u, "url")?;
+            check_regex(u, "url", warnings)?;
         }
         for c in &self.any {
-            c.validate()?;
+            c.validate(warnings)?;
         }
         if let Some(c) = &self.not {
-            c.validate()?;
+            c.validate(warnings)?;
         }
         Ok(())
     }
 }
 
+/// JavaScript-only syntax: backreferences and `[^]` (any character).
+static JS_ONLY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\[1-9]|\\k<[A-Za-z_][A-Za-z0-9_]*>|\[\^\]").unwrap());
+
 /// Check a JavaScript regular expression with Rust's syntax. Look-around,
-/// which Rust lacks, is checked as a plain group.
-fn check_regex(re: &str, what: &str) -> Result<(), String> {
+/// which Rust lacks, is checked as a plain group; with backreferences or
+/// `[^]` the rest is checked and a warning added, since only the browser
+/// can tell.
+fn check_regex(re: &str, what: &str, warnings: &mut Vec<String>) -> Result<(), String> {
     let plain = ["(?<=", "(?<!", "(?=", "(?!"]
         .iter()
         .fold(re.to_string(), |s, look| s.replace(look, "(?:"));
-    Regex::new(&plain)
-        .map(|_| ())
-        .map_err(|e| format!("{what} 정규식 오류: {re} ({e})"))
+    let Err(e) = Regex::new(&plain) else {
+        return Ok(());
+    };
+    let rest = JS_ONLY.replace_all(&plain, "(?:)");
+    if rest != plain && Regex::new(&rest).is_ok() {
+        warnings.push(format!(
+            "{what} 정규식 {re}은(는) 브라우저에서만 확인할 수 있습니다 ({e})"
+        ));
+        return Ok(());
+    }
+    Err(format!("{what} 정규식 오류: {re} ({e})"))
 }
 
 /// "어떻게", "방법", "가이드", "하는 법": the user wants to learn, not to have it done.
@@ -166,17 +185,28 @@ static GUIDANCE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// Gentler ways to ask ("…하는 거 알려줘", "안내해줘"): guidance only about GitHub.
+static WEAK_GUIDANCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"는\s*(거|것)\s*(좀\s*)?알려|안내\s*해").unwrap());
+
+static GITHUB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)github|깃허브|깃헙|(^|[^a-z])(git|repos?|repository|pages|actions?|workflows?)([^a-z]|$)|저장소|리포지토리|레포([^트]|$)|워크\s*플로").unwrap()
+});
+
 /// Words of a task to be done for the user ("실패한 … 알려줘", "요약해줘").
 static TASK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(실패|모아|요약|조회|찾아|검색해|정리해|빌드해|빌드할\s*수|분석해|목록|내역|현황)",
-    )
-    .unwrap()
+    Regex::new(r"(?i)(실패|모아|요약|조회|찾아|검색해|정리해|빌드해|빌드할\s*수|분석해)").unwrap()
 });
+
+/// Lists to be shown ("목록 알려줘"), unless the user asks how to see them
+/// ("내역 보는 법").
+static LISTING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"목록|내역|현황").unwrap());
+static HOW_TO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"는\s*법|방법").unwrap());
 
 /// The request asks to be taught rather than to have it done.
 pub fn asks_for_guidance(text: &str) -> bool {
-    GUIDANCE.is_match(text) && !TASK.is_match(text)
+    let asks = GUIDANCE.is_match(text) || (WEAK_GUIDANCE.is_match(text) && GITHUB.is_match(text));
+    asks && !TASK.is_match(text) && (!LISTING.is_match(text) || HOW_TO.is_match(text))
 }
 
 #[cfg(test)]
@@ -191,6 +221,9 @@ mod tests {
             "Actions 어떻게 써?",
             "깃허브 레포 생성 가이드",
             "how to create a repo",
+            "Actions 실행 내역 보는 법 알려줘",
+            "깃허브에 저장소 만드는 거 알려줘",
+            "GitHub Pages 설정 안내해줘",
         ] {
             assert!(asks_for_guidance(t), "{t}");
         }
@@ -200,12 +233,15 @@ mod tests {
             "저장소 목록 알려줘",
             "날씨 알려줘",
             "FolderAI를 빌드할 수 있게 방법을 찾아줘",
+            "회의실 예약하는 거 알려줘",
+            "오늘 일정 안내해줘",
+            "회의실 예약 현황 알려줘",
         ] {
             assert!(!asks_for_guidance(t), "{t}");
         }
     }
 
-    fn guide(json: &str) -> Result<(), String> {
+    fn guide(json: &str) -> Result<Vec<String>, String> {
         serde_json::from_str::<Guide>(json).unwrap().validate()
     }
 
@@ -218,6 +254,13 @@ mod tests {
             r#"{"title":"a","page":"^https://x\\.example/(?!new)(?<o>[^/]+)","done":{"any":[{"url":"/a"},{"text":"b"}]}}"#,
         ))
         .unwrap();
+        let w = guide(&base(
+            r#"{"title":"a","page":"/(a|b)/\\1$","done":{"url":"x[^]y"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("1번째 단계: page"));
+        assert!(guide(&base(r#"{"title":"a","page":"(unclosed\\1"}"#)).is_err());
         assert!(guide(&base(r#"{"title":"a","page":"(unclosed"}"#)).is_err());
         assert!(guide(&base(r#"{"title":"a","done":{}}"#)).is_err());
         assert!(guide(&base(r#"{"title":"a","skip":{"not":{}}}"#)).is_err());
