@@ -48,6 +48,10 @@ fn launcher_visible(app: &AppHandle) -> bool {
 }
 
 impl EventSink for TauriSink {
+    fn jobs_removed(&self, _ids: &[String]) {
+        let _ = self.app.emit("jobs-cleared", ());
+    }
+
     fn job_updated(&self, job: &Job, previous: JobStatus) {
         let _ = self.app.emit("job-updated", job);
         if job.status == previous {
@@ -475,12 +479,7 @@ fn github_disconnect(state: tauri::State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn set_llm_key(state: tauri::State<'_, AppState>, key: Option<String>) -> Result<(), String> {
-    let secrets = &state.jobs.context().secrets;
-    match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
-        Some(k) => secrets.set(Secret::LlmApiKey, &k),
-        None => secrets.delete(Secret::LlmApiKey),
-    }
-    .map_err(|e| e.to_string())
+    state.jobs.context().set_llm_key(key.as_deref())
 }
 
 /// Send a short request with the saved LLM settings; returns a status line.
@@ -671,12 +670,20 @@ pub fn run() {
             let log_dir = app.path().app_log_dir()?.join("jobs");
             let settings_path = config_dir.join("settings.json");
             let first_run = !settings_path.exists();
-            let settings = Settings::load(&settings_path);
+            let (settings, settings_problem) = Settings::load_checked(&settings_path);
             if first_run {
                 // Marks the first run as done.
                 let _ = settings.save(&settings_path);
             }
             let hotkey = settings.hotkey.clone();
+            if let Some(problem) = settings_problem {
+                let _ = handle
+                    .notification()
+                    .builder()
+                    .title("Edwin")
+                    .body(problem)
+                    .show();
+            }
             // Sign-ins made in Edwin's browser persist here.
             let browser_profile = app.path().app_local_data_dir()?.join("browser-profile");
             let ctx = Arc::new(
