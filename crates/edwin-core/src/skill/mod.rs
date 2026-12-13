@@ -20,19 +20,30 @@ pub const BROWSER: &str = "browser";
 pub const BROWSER_READ: &str = "browser.read";
 
 macro_rules! built_in {
-    ($name:literal) => {
+    (guide $name:literal) => {
         (
             $name,
             include_str!(concat!("builtin/", $name, "/SKILL.md")),
-            include_str!(concat!("builtin/", $name, "/guide.json")),
+            Some(include_str!(concat!("builtin/", $name, "/guide.json"))),
+        )
+    };
+    (agent $name:literal) => {
+        (
+            $name,
+            include_str!(concat!("builtin/", $name, "/SKILL.md")),
+            None,
         )
     };
 }
 
-const BUILT_IN: &[(&str, &str, &str)] = &[
-    built_in!("github-new-repo"),
-    built_in!("github-pages"),
-    built_in!("github-actions"),
+/// Built-in skills: name, SKILL.md and, for guides, guide.json.
+const BUILT_IN: &[(&str, &str, Option<&str>)] = &[
+    built_in!(guide "github-new-repo"),
+    built_in!(guide "github-pages"),
+    built_in!(guide "github-actions"),
+    built_in!(agent "package-versions"),
+    built_in!(agent "github-trending"),
+    built_in!(agent "hacker-news"),
 ];
 
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9-]{0,63}$").unwrap());
@@ -486,7 +497,7 @@ pub fn catalog(dirs: &Dirs) -> (Vec<Skill>, Vec<String>) {
     for (name, md, guide_json) in BUILT_IN {
         let s = parse(
             md,
-            Some(guide_json),
+            *guide_json,
             Source::BuiltIn,
             None,
             vec![],
@@ -569,7 +580,13 @@ references/rooms.md를 읽는다.
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(skills.len(), BUILT_IN.len());
         for s in &skills {
-            assert!(s.is_guide());
+            if !s.is_guide() {
+                // Agent skills work on public pages, read-only.
+                assert!(s.read_only() && s.guide.is_none(), "{}", s.name);
+                assert!(!s.body.is_empty() && !s.meta.examples.is_empty(), "{}", s.name);
+                assert!(!s.info().site.is_empty(), "{}", s.name);
+                continue;
+            }
             let g = s.guide.as_ref().unwrap();
             assert_eq!(g.id, s.name);
             assert_eq!(g.site, "github.com");
@@ -599,8 +616,19 @@ references/rooms.md를 읽는다.
             pick("GitHub Actions 워크플로 처음 만드는 방법 알려줘"),
             Some("github-actions")
         );
+        assert_eq!(
+            pick("이번 주 Rust 트렌딩 레포 5개"),
+            Some("github-trending")
+        );
+        assert_eq!(
+            pick("pip로 numpy 최신 버전 뭐야"),
+            Some("package-versions")
+        );
+        assert_eq!(pick("해커 뉴스 요약해줘"), Some("hacker-news"));
         // Not asking for guidance, or no skill for it.
         assert_eq!(pick("GitHub에 저장소 만들어줘"), None);
+        assert_eq!(pick("이 PC에서 FolderAI를 빌드할 수 있게 준비해줘"), None);
+        assert_eq!(pick("이번 주에 실패한 Actions를 모아줘"), None);
         assert_eq!(pick("날씨 알려줘"), None);
         for s in &skills {
             for e in &s.meta.examples {
@@ -623,7 +651,7 @@ references/rooms.md를 읽는다.
                 .1
                 .replace("GitHub Pages로 웹사이트 게시하기", "사내판"),
         );
-        write(&user, "github-pages/guide.json", BUILT_IN[1].2);
+        write(&user, "github-pages/guide.json", BUILT_IN[1].2.unwrap());
         write(
             &user,
             "broken/SKILL.md",
@@ -653,6 +681,9 @@ references/rooms.md를 읽는다.
             names,
             [
                 "github-new-repo",
+                "package-versions",
+                "github-trending",
+                "hacker-news",
                 "room-booking",
                 "old-guide",
                 "github-pages"
