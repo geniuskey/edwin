@@ -23,9 +23,11 @@ pub struct Event {
 pub struct Cdp {
     tx: mpsc::UnboundedSender<Message>,
     pending: Pending,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     events: broadcast::Sender<Event>,
     closed: Arc<AtomicBool>,
+    /// JavaScript dialogs closed since last taken, as "confirm: text".
+    dialogs: Arc<Mutex<Vec<String>>>,
 }
 
 impl Cdp {
@@ -38,6 +40,8 @@ impl Cdp {
         let pending: Pending = Arc::default();
         let (events, _) = broadcast::channel(512);
         let closed = Arc::new(AtomicBool::new(false));
+        let next_id = Arc::new(AtomicU64::new(1));
+        let dialogs: Arc<Mutex<Vec<String>>> = Arc::default();
 
         tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
@@ -47,6 +51,7 @@ impl Cdp {
             }
         });
         let (p, ev, cl) = (pending.clone(), events.clone(), closed.clone());
+        let (out, ids, dl) = (tx.clone(), next_id.clone(), dialogs.clone());
         tokio::spawn(async move {
             while let Some(Ok(msg)) = stream.next().await {
                 let Message::Text(text) = msg else { continue };
@@ -66,6 +71,27 @@ impl Cdp {
                         let _ = tx.send(r);
                     }
                 } else if let Some(method) = v.get("method").and_then(Value::as_str) {
+                    // A dialog blocks the page and every call into it: close it
+                    // right away (only alerts are accepted).
+                    if method == "Page.javascriptDialogOpening" {
+                        let kind = v["params"]["type"].as_str().unwrap_or("dialog");
+                        let mut m = json!({
+                            "id": ids.fetch_add(1, Ordering::SeqCst),
+                            "method": "Page.handleJavaScriptDialog",
+                            "params": {"accept": kind == "alert"},
+                        });
+                        if let Some(sid) = v.get("sessionId") {
+                            m["sessionId"] = sid.clone();
+                        }
+                        let _ = out.send(Message::Text(m.to_string().into()));
+                        let text: String = v["params"]["message"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(500)
+                            .collect();
+                        dl.lock().unwrap().push(format!("{kind}: {text}"));
+                    }
                     let _ = ev.send(Event {
                         method: method.to_string(),
                         params: v.get("params").cloned().unwrap_or(Value::Null),
@@ -85,14 +111,19 @@ impl Cdp {
         Ok(Self {
             tx,
             pending,
-            next_id: AtomicU64::new(1),
+            next_id,
             events,
             closed,
+            dialogs,
         })
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn take_dialogs(&self) -> Vec<String> {
+        std::mem::take(&mut *self.dialogs.lock().unwrap())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {

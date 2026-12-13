@@ -219,6 +219,13 @@
     }
     return null;
   };
+  const SECRET = /\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)/i;
+  const secret = (el) => el.tagName === "INPUT" && ((el.type || "").toLowerCase() === "password" || SECRET.test(el.getAttribute("autocomplete") || ""));
+  // A frame Edwin cannot look into (cross-origin): what happens inside is unknown.
+  const opaque = (el) => {
+    if (!el || !["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(el.tagName)) return false;
+    try { return !el.contentDocument; } catch (_) { return true; }
+  };
   const describe = (el) => {
     if (!el || el.nodeType !== 1) return null;
     const form = el.closest("form");
@@ -238,9 +245,11 @@
       tag: target.tagName,
       type: (target.type || "").toLowerCase(),
       href: target.tagName === "A" ? target.getAttribute("href") : null,
+      dataMethod: (target.getAttribute("data-method") || target.getAttribute("data-turbo-method") || "").toLowerCase(),
+      opaque: opaque(el),
       editable,
       multiline: el.tagName === "TEXTAREA" || (el.isContentEditable && rl !== "searchbox"),
-      password: el.tagName === "INPUT" && t === "password",
+      password: secret(el),
       inForm: !!form,
       formMethod: form ? (form.getAttribute("method") || "get").toLowerCase() : null,
       formSearch: form ? form.getAttribute("role") === "search" || !!form.querySelector("input[type=search]") : false,
@@ -249,21 +258,26 @@
     };
   };
 
+  // Descend into open shadow roots and same-origin frames.
   const elementAt = (x, y) => {
-    let doc = document, el = doc.elementFromPoint(x, y);
-    // Descend into same-origin frames.
-    while (el && el.tagName === "IFRAME") {
-      try {
-        const r = el.getBoundingClientRect();
-        const inner = el.contentDocument;
-        if (!inner) break;
-        x -= r.left;
-        y -= r.top;
-        doc = inner;
-        el = inner.elementFromPoint(x, y);
-      } catch (_) { break; }
+    let el = document.elementFromPoint(x, y);
+    while (el) {
+      const inner = el.shadowRoot?.elementFromPoint(x, y);
+      if (inner && inner !== el) {
+        el = inner;
+        continue;
+      }
+      if (el.tagName !== "IFRAME" || opaque(el)) break;
+      const r = el.getBoundingClientRect();
+      x -= r.left;
+      y -= r.top;
+      el = el.contentDocument.elementFromPoint(x, y);
     }
     return el;
+  };
+  const within = (el, n) => {
+    for (; n; n = n.nodeType === 11 ? n.host : n.nodeType === 9 ? n.defaultView?.frameElement : n.parentNode) if (n === el) return true;
+    return false;
   };
 
   // Deepest focused element, through shadow roots and same-origin frames.
@@ -271,9 +285,8 @@
     let el = document.activeElement;
     while (el) {
       if (el.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
-      else if (el.tagName === "IFRAME") {
-        try { el = el.contentDocument?.activeElement || null; } catch (_) { break; }
-      } else break;
+      else if (el.tagName === "IFRAME" && !opaque(el)) el = el.contentDocument.activeElement || null;
+      else break;
     }
     return el && el.tagName !== "BODY" && el.tagName !== "HTML" ? el : null;
   };
@@ -290,12 +303,15 @@
         el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
         b = absRect(el);
       }
-      return { x: b.x + b.w / 2, y: b.y + b.h / 2, desc: describe(el) };
+      const x = b.x + b.w / 2, y = b.y + b.h / 2;
+      const at = elementAt(x, y);
+      const hit = within(el, at) || at?.closest?.("label")?.control === el;
+      return { x, y, hit, desc: describe(el) };
     },
     describeRef: (r) => describe(resolve(r)),
     describeAt: (x, y) => describe(elementAt(x, y)),
     describeFocused: () => describe(focused()),
-    focusedIsPassword: () => { const f = focused(); return !!f && f.tagName === "INPUT" && (f.type || "").toLowerCase() === "password"; },
+    focusedIsPassword: () => { const f = focused(); return !!f && (secret(f) || opaque(f)); },
     scrollAt(x, y, dx, dy) {
       let el = elementAt(x, y);
       while (el && el.nodeType === 1) {
@@ -323,7 +339,7 @@
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
       };
-      if (el.tagName === "INPUT" && t === "password") return { error: "password" };
+      if (secret(el) || opaque(el)) return { error: "password" };
       if (el.tagName === "SELECT") {
         const want = String(value).trim().toLowerCase();
         const opt = [...el.options].find((o) => o.value.toLowerCase() === want) || [...el.options].find((o) => o.text.trim().toLowerCase() === want);

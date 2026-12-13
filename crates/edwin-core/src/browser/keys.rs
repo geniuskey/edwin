@@ -178,6 +178,36 @@ pub fn presses_enter(seq: &[Chord]) -> bool {
     seq.iter().any(|c| c.key.key == "Enter")
 }
 
+/// Enter or Space: the keys that activate a focused button, link or checkbox.
+pub fn activates(c: &Chord) -> bool {
+    c.key.key == "Enter" || c.key.key == " "
+}
+
+/// Keys that move focus to another element before a later key acts on it.
+pub fn moves_focus(c: &Chord) -> bool {
+    c.key.key == "Tab" || c.key.key.starts_with("Arrow")
+}
+
+/// Alt+key triggers a page's access keys.
+pub fn access_key(c: &Chord) -> bool {
+    c.modifiers & ALT != 0 && c.key.text.as_deref().is_some_and(|t| t != "\r")
+}
+
+/// Whether the sequence puts characters into the focused field: printable
+/// keys, Space or a paste.
+pub fn enters_text(seq: &[Chord]) -> bool {
+    seq.iter().any(|c| {
+        let k = c.key.key.as_str();
+        if c.modifiers & (CTRL | META) != 0 {
+            k.eq_ignore_ascii_case("v")
+        } else if c.modifiers & SHIFT != 0 && k == "Insert" {
+            true
+        } else {
+            c.modifiers & ALT == 0 && c.key.text.as_deref().is_some_and(|t| t != "\r")
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +228,19 @@ mod tests {
         assert_eq!(down["type"], "rawKeyDown");
         let (down, _) = events(&parse_sequence("Enter").unwrap()[0]);
         assert_eq!(down["text"], "\r");
+    }
+
+    #[test]
+    fn detects_text_entry() {
+        let t = |s: &str| enters_text(&parse_sequence(s).unwrap());
+        assert!(t("a"));
+        assert!(t("shift+1"));
+        assert!(t("Space"));
+        assert!(t("ctrl+v"));
+        assert!(t("shift+Insert"));
+        assert!(!t("Enter"));
+        assert!(!t("Tab Backspace ctrl+a"));
+        assert!(access_key(&parse_sequence("alt+s").unwrap()[0]));
+        assert!(!access_key(&parse_sequence("alt+Enter").unwrap()[0]));
     }
 }

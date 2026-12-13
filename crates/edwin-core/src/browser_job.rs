@@ -466,12 +466,12 @@ async fn browser_action(
         _ = jc.cancel.cancelled() => return Err(JobError::Cancelled),
     };
     run.report.actions += 1;
-    if let Some(host) = reqwest::Url::parse(&browser.current_url())
+    let landed = reqwest::Url::parse(&browser.current_url())
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https"))
-        .and_then(|u| u.host_str().map(str::to_string))
-    {
-        run.sites.insert(host);
+        .and_then(|u| u.host_str().map(str::to_string));
+    if let Some(host) = &landed {
+        run.sites.insert(host.clone());
     }
     let (text, images) = render(&out.content);
     if out.is_error {
@@ -492,6 +492,18 @@ async fn browser_action(
             },
             title,
         );
+    }
+    if let (Some(s), Some(host)) = (skill, &landed)
+        && !s.site_allowed(host)
+    {
+        return Ok(ActionResult {
+            text: format!(
+                "Error: the tab is now on {host}, which this skill may not use (sites: {}). Its content was not read. Navigate back to an allowed site.",
+                s.meta.sites.join(", ")
+            ),
+            images: vec![],
+            ok: false,
+        });
     }
     Ok(ActionResult {
         text,
@@ -584,6 +596,9 @@ const ACTING: &[&str] = &[
     "form_input",
 ];
 
+/// Tools that return what a page shows.
+const READING: &[&str] = &["read_page", "find", "get_page_text", "screenshot", "zoom"];
+
 /// The skill's rules on top of the approval gate. Marks `preview` as
 /// consequential when the skill makes the call one.
 fn gate(
@@ -614,8 +629,26 @@ fn gate(
                 ));
             }
         }
+        if !preview.host.is_empty() && !s.site_allowed(&preview.host) {
+            if name == "switch_tab" || READING.contains(&name) {
+                return Gate::Refuse(format!(
+                    "Error: this skill may only use these sites: {}. {} is not one of them, so \"{name}\" was not performed. Navigate to an allowed site.",
+                    s.meta.sites.join(", "),
+                    preview.host
+                ));
+            }
+            if ACTING.contains(&name) {
+                preview.consequential = true;
+            }
+        }
         if s.strict() && ACTING.contains(&name) {
             preview.consequential = true;
+        }
+        if s.read_only() && (preview.activates || name == "left_click_drag") {
+            return Gate::Refuse(format!(
+                "Error: this skill is read-only, so \"{}\" was not performed. Use read_page, find or links instead, or finish and tell the user what they need to do themselves.",
+                preview.what
+            ));
         }
     }
     if !preview.consequential {
@@ -807,6 +840,7 @@ mod tests {
     fn preview(consequential: bool, host: &str) -> Preview {
         Preview {
             consequential,
+            activates: false,
             what: "버튼 ‘보내기’ 클릭".into(),
             url: format!("https://{host}/"),
             host: host.into(),
@@ -938,6 +972,47 @@ mod tests {
             ),
             Gate::Run
         );
+    }
+
+    #[test]
+    fn keeps_skills_on_their_sites() {
+        let none = BTreeSet::new();
+        let ro = skill("  sites: [corp.com]\n");
+        let rw = skill("  tools: [browser]\n  sites: [corp.com]\n");
+        let g = |name: &str, p: &mut Preview, s: &Skill| gate(name, &json!({}), p, Some(s), &none);
+        assert!(matches!(
+            g("get_page_text", &mut preview(false, "evil.io"), &ro),
+            Gate::Refuse(_)
+        ));
+        assert!(matches!(
+            g("switch_tab", &mut preview(false, "evil.io"), &rw),
+            Gate::Refuse(_)
+        ));
+        assert!(matches!(
+            g("left_click", &mut preview(false, "evil.io"), &ro),
+            Gate::Refuse(_)
+        ));
+        assert_eq!(
+            g("left_click", &mut preview(false, "evil.io"), &rw),
+            Gate::Confirm { remember: false }
+        );
+        assert_eq!(
+            g("get_page_text", &mut preview(false, "corp.com"), &ro),
+            Gate::Run
+        );
+        assert_eq!(g("switch_tab", &mut preview(false, ""), &ro), Gate::Run);
+
+        // Read-only: no drags, and Enter or Space only in search fields.
+        assert!(matches!(
+            g("left_click_drag", &mut preview(false, "corp.com"), &ro),
+            Gate::Refuse(_)
+        ));
+        let mut enter = preview(false, "corp.com");
+        enter.activates = true;
+        assert!(matches!(g("key", &mut enter, &ro), Gate::Refuse(_)));
+        let mut enter = preview(false, "corp.com");
+        enter.activates = true;
+        assert_eq!(g("key", &mut enter, &rw), Gate::Run);
     }
 
     #[test]
