@@ -140,6 +140,15 @@ fn read_version(tool: Tool, out: &str) -> Option<Version> {
     }
 }
 
+/// Every installed version the output lists: all .NET SDKs, one version
+/// for other tools.
+pub fn installed_versions(tool: Tool, out: &str) -> Vec<Version> {
+    match tool {
+        Tool::DotNet => out.lines().filter_map(parse_loose).collect(),
+        _ => read_version(tool, out).into_iter().collect(),
+    }
+}
+
 /// Runs outside the repository: in a folder with a rust-toolchain file,
 /// `rustc --version` would download that toolchain without asking.
 pub async fn check(
@@ -237,6 +246,29 @@ fn npm_global(pkg: &str, pin: Option<&str>) -> String {
     }
 }
 
+/// Yarn 2+ is not published as the npm "yarn" package (that is 1.x).
+fn yarn_commands(pin: Option<&str>) -> Vec<String> {
+    match pin {
+        Some(v) if parse_loose(v).is_some_and(|v| v.major >= 2) => vec![
+            "npm install -g corepack".into(),
+            "corepack enable".into(),
+            format!("corepack prepare yarn@{v} --activate"),
+        ],
+        _ => vec![npm_global("yarn", pin)],
+    }
+}
+
+/// Major lines winget's "OpenJS.NodeJS.LTS" may install.
+const NODE_LTS_MAJORS: [u64; 2] = [24, 26];
+
+fn node_lts_fits(c: Option<&Constraint>) -> bool {
+    c.is_none_or(|c| {
+        NODE_LTS_MAJORS
+            .iter()
+            .all(|&m| c.matches(&Version::new(m, 0, 0)) && c.matches(&Version::new(m, 99, 0)))
+    })
+}
+
 fn windows_plan(
     tool: Tool,
     c: Option<&Constraint>,
@@ -257,12 +289,17 @@ fn windows_plan(
     };
     match tool {
         Tool::Git => auto(vec![wg("Git.Git")]),
-        Tool::Node => {
-            // LTS unless the project needs an odd major the LTS line misses.
-            auto(vec![wg("OpenJS.NodeJS.LTS")])
-        }
+        Tool::Node if node_lts_fits(c) => auto(vec![wg("OpenJS.NodeJS.LTS")]),
+        Tool::Node => InstallPlan {
+            commands: vec![],
+            automatic: false,
+            note: Some(
+                "요구 버전이 Node.js LTS와 맞지 않아 자동으로 설치하지 않습니다. 버전 관리자(nvm-windows, Volta, fnm)로 요구 버전을 설치하세요."
+                    .into(),
+            ),
+        },
         Tool::Pnpm => auto(vec![npm_global("pnpm", pin)]),
-        Tool::Yarn => auto(vec![npm_global("yarn", None)]),
+        Tool::Yarn => auto(yarn_commands(pin)),
         Tool::Bun => auto(vec![wg("Oven-sh.Bun")]),
         Tool::Rust => {
             if upgrade {
@@ -321,7 +358,7 @@ fn mac_plan(tool: Tool, c: Option<&Constraint>, upgrade: bool, pin: Option<&str>
             note: None,
         },
         Tool::Yarn => InstallPlan {
-            commands: vec![npm_global("yarn", None)],
+            commands: yarn_commands(pin),
             automatic: true,
             note: None,
         },
@@ -407,5 +444,24 @@ mod tests {
         assert_eq!(java_major(Constraint::at_least("17").as_ref()), 21);
         assert_eq!(java_major(Constraint::pin("11", false).as_ref()), 11);
         assert_eq!(dotnet_major(Constraint::at_least("9.0").as_ref()), 9);
+    }
+
+    #[test]
+    fn node_and_yarn_plans() {
+        assert!(node_lts_fits(None));
+        assert!(node_lts_fits(Constraint::npm(">=18").as_ref()));
+        assert!(!node_lts_fits(Constraint::pin("20.11.0", false).as_ref()));
+        assert_eq!(
+            yarn_commands(Some("1.22.19")),
+            ["npm install -g yarn@1.22.19"]
+        );
+        assert_eq!(
+            yarn_commands(Some("4.1.0")).last().unwrap(),
+            "corepack prepare yarn@4.1.0 --activate"
+        );
+        assert_eq!(
+            installed_versions(Tool::DotNet, "6.0.400 [C:\\sdk]\n8.0.204 [C:\\sdk]").len(),
+            2
+        );
     }
 }

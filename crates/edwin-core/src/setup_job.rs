@@ -240,9 +240,17 @@ fn row(r: &Requirement, found: Found) -> ToolCheckRow {
     let (found_text, state) = match &found {
         Found::Missing => (None, ToolState::Missing),
         Found::Present {
-            version: Some(v), ..
+            version: Some(v),
+            raw,
         } => {
-            let ok = r.constraint.as_ref().is_none_or(|c| c.matches(v));
+            let fit = r.constraint.as_ref().map_or(Some(v.clone()), |c| {
+                tools::installed_versions(r.tool, raw)
+                    .into_iter()
+                    .filter(|x| c.matches(x))
+                    .max()
+            });
+            let ok = fit.is_some();
+            let v = fit.as_ref().unwrap_or(v);
             (
                 Some(v.to_string()),
                 if ok {
@@ -291,7 +299,7 @@ fn install_changes(profile: &Profile, rows: &[ToolCheckRow]) -> Vec<PlannedChang
                 (false, true) => "업그레이드",
                 _ => "설치",
             };
-            if too_new && !matches!(r.tool, Tool::Pnpm | Tool::Yarn) {
+            if too_new && !(matches!(r.tool, Tool::Pnpm | Tool::Yarn) && r.pin.is_some()) {
                 plan = tools::InstallPlan {
                     commands: vec![],
                     automatic: false,
@@ -333,7 +341,16 @@ fn version_manager(tool: Tool) -> &'static str {
 
 async fn rust_toolchain_installed(jc: &JobCtx, channel: &str) -> JobResultT<bool> {
     let out = shell::capture("rustup toolchain list", None, &jc.ctx().shell, &jc.cancel).await?;
-    Ok(out.is_some_and(|o| o.lines().any(|l| l.trim().starts_with(channel))))
+    Ok(out.is_some_and(|o| o.lines().any(|l| toolchain_listed(l, channel))))
+}
+
+/// "1.80.0-x86_64-pc-windows-msvc (default)" lists channel "1.80.0", not "1.8".
+fn toolchain_listed(line: &str, channel: &str) -> bool {
+    let name = line.split_whitespace().next().unwrap_or("");
+    name == channel
+        || name
+            .strip_prefix(channel)
+            .is_some_and(|rest| rest.starts_with('-'))
 }
 
 fn log_path(jc: &JobCtx, name: &str) -> PathBuf {
@@ -510,4 +527,35 @@ async fn run_build(jc: &JobCtx, repo: &Path, profile: &Profile) -> (BuildOutcome
     }
     outcome.success = true;
     (outcome, Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolchain_names() {
+        let l = "1.80.0-x86_64-pc-windows-msvc (default)";
+        assert!(toolchain_listed(l, "1.80.0"));
+        assert!(!toolchain_listed(l, "1.8"));
+        assert!(!toolchain_listed("1.80.1-x86_64-pc-windows-msvc", "1.80"));
+        assert!(toolchain_listed("stable-x86_64-pc-windows-msvc", "stable"));
+    }
+
+    #[test]
+    fn any_installed_dotnet_sdk_satisfies() {
+        let r = Requirement {
+            tool: Tool::DotNet,
+            constraint: crate::version::Constraint::pin("8.0.100", false),
+            sources: vec!["global.json".into()],
+            pin: None,
+        };
+        let found = Found::Present {
+            version: Some(semver::Version::new(9, 0, 100)),
+            raw: "8.0.204 [C:\\sdk]\n9.0.100 [C:\\sdk]".into(),
+        };
+        let row = row(&r, found);
+        assert!(matches!(row.state, ToolState::Ok));
+        assert_eq!(row.found.as_deref(), Some("8.0.204"));
+    }
 }

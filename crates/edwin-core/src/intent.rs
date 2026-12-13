@@ -65,7 +65,7 @@ pub struct Interpretation {
 
 static ACTIONS_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(github\s*actions?|actions?|액션|워크플로|workflow|\bci\b|파이프라인|pipeline)",
+        r"(?i)(github\s*actions?|(?-u:\b)actions?(?-u:\b)|액션|워크플로|workflow|(?-u:\b)ci(?-u:\b)|파이프라인|pipeline)",
     )
     .unwrap()
 });
@@ -74,6 +74,10 @@ static FAIL_WORDS: LazyLock<Regex> =
 static SETUP_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(빌드|build|셋업|세팅|setup|set\s*up|개발\s*환경|환경\s*(구성|설정|준비)|준비|설치|컴파일|compile)")
         .unwrap()
+});
+/// Setup words that outweigh web words ("웹 프로젝트 빌드 환경 준비해줘").
+static STRONG_SETUP_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(빌드|build|컴파일|compile|개발\s*환경|환경\s*(구성|설정|준비))").unwrap()
 });
 /// Websites and browser work: "사이트", "로그인해서", "example.com".
 static WEB_WORDS: LazyLock<Regex> = LazyLock::new(|| {
@@ -191,7 +195,7 @@ pub fn interpret_with_rules(text: &str) -> Interpretation {
         Intent::ActionsFailures {
             period: period(text),
         }
-    } else if WEB_WORDS.is_match(text) {
+    } else if !STRONG_SETUP_WORDS.is_match(text) && WEB_WORDS.is_match(text) {
         Intent::WebTask
     } else if SETUP_WORDS.is_match(text) {
         Intent::DevSetup {
@@ -273,6 +277,30 @@ mod tests {
             interpret_with_rules("이 PC에서 FolderAI를 빌드할 수 있게 준비해줘.").intent,
             Intent::DevSetup { .. }
         ));
+    }
+
+    #[test]
+    fn word_boundaries_and_order() {
+        assert!(!matches!(
+            interpret_with_rules("transaction 실패 원인 정리해줘").intent,
+            Intent::ActionsFailures { .. }
+        ));
+        assert!(!matches!(
+            interpret_with_rules("decision 오류").intent,
+            Intent::ActionsFailures { .. }
+        ));
+        assert!(matches!(
+            interpret_with_rules("어제 CI가 실패한 거 모아줘").intent,
+            Intent::ActionsFailures { .. }
+        ));
+        assert!(matches!(
+            interpret_with_rules("웹 프로젝트 빌드 환경 준비해줘").intent,
+            Intent::DevSetup { .. }
+        ));
+        assert_eq!(
+            interpret_with_rules("사이트에 로그인해서 예약 준비해줘").intent,
+            Intent::WebTask
+        );
     }
 
     #[test]

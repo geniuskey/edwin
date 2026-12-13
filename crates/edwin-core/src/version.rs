@@ -60,8 +60,8 @@ impl Constraint {
         }
         let alternatives = raw
             .split("||")
-            .filter_map(|alt| parse_req(&npm_alt_to_semver(alt)))
-            .collect::<Vec<_>>();
+            .map(|alt| parse_req(&npm_alt_to_semver(alt)))
+            .collect::<Option<Vec<_>>>()?;
         (!alternatives.is_empty()).then(|| Self {
             raw: raw.to_string(),
             alternatives,
@@ -94,6 +94,10 @@ impl Constraint {
                     // semver has no "not equal"; ignore exclusions.
                     let _ = v;
                     None
+                } else if let Some(v) = p.strip_prefix("<=") {
+                    Some(format!("<={}", pad3(v.trim())))
+                } else if let Some(v) = p.strip_prefix('>').filter(|v| !v.starts_with('=')) {
+                    Some(format!(">{}", pad3(v.trim())))
                 } else {
                     Some(p.to_string())
                 }
@@ -186,17 +190,24 @@ fn npm_alt_to_semver(alt: &str) -> String {
         .join(", ")
 }
 
+/// PEP 440 compares "3.9" as "3.9.0"; semver reads ">3.9" as ">=3.10.0" and
+/// "<=3.12" as "<3.13.0".
+fn pad3(v: &str) -> String {
+    let mut v = v.to_string();
+    for _ in v.split('.').count()..3 {
+        v.push_str(".0");
+    }
+    v
+}
+
+/// Unparsable ranges give no constraint rather than a guessed one that could
+/// drop an upper bound.
 fn parse_req(s: &str) -> Option<VersionReq> {
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
-    VersionReq::parse(s).ok().or_else(|| {
-        // Bare "18" is a caret range in npm, which semver also does; anything
-        // still unparsable falls back to a minimum.
-        parse_loose(s)
-            .and_then(|v| VersionReq::parse(&format!(">={}.{}.{}", v.major, v.minor, v.patch)).ok())
-    })
+    VersionReq::parse(s).ok()
 }
 
 #[cfg(test)]
@@ -246,6 +257,17 @@ mod tests {
         assert!(c.matches(&v("3.12.0")) && !c.matches(&v("4.0.0")) && !c.matches(&v("3.9.0")));
         let c = Constraint::pep440("==3.11.*").unwrap();
         assert!(c.matches(&v("3.11.9")) && !c.matches(&v("3.12.0")));
+        let c = Constraint::pep440(">3.9").unwrap();
+        assert!(c.matches(&v("3.9.5")) && !c.matches(&v("3.9.0")));
+        let c = Constraint::pep440("<=3.12").unwrap();
+        assert!(c.matches(&v("3.12.0")) && !c.matches(&v("3.12.4")));
+    }
+
+    #[test]
+    fn unparsable_ranges_give_no_constraint() {
+        assert!(Constraint::npm(">=18 <20 garbage!").is_none());
+        assert!(Constraint::npm("^18 || nonsense").is_none());
+        assert!(Constraint::pep440(">=3.9,<3.13abc").is_none());
     }
 
     #[test]

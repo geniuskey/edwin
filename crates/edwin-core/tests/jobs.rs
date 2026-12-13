@@ -82,7 +82,7 @@ async fn approve_then_cancel_during_build() {
         &id,
         Response::Approve {
             approved: true,
-            change_ids: ids,
+            change_ids: vec!["build".into()],
         },
     )
     .unwrap();
@@ -142,12 +142,12 @@ async fn failed_build_reports_command_and_error() {
     let Some(Prompt::Approve { changes, .. }) = &j.prompt else {
         panic!()
     };
-    let ids = changes.iter().map(|c| c.id.clone()).collect();
+    assert!(changes.iter().any(|c| c.id == "build"));
     jobs.respond(
         &id,
         Response::Approve {
             approved: true,
-            change_ids: ids,
+            change_ids: vec!["build".into()],
         },
     )
     .unwrap();

@@ -63,6 +63,23 @@ pub enum RepoRuns {
     Skipped,
 }
 
+const FAILED_CONCLUSIONS: [&str; 3] = ["failure", "timed_out", "startup_failure"];
+
+/// Longest `retry-after` worth waiting for once before giving up.
+const MAX_RETRY_WAIT: u64 = 60;
+
+fn header<'a>(h: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn reset_time(h: &reqwest::header::HeaderMap) -> String {
+    header(h, "x-ratelimit-reset")
+        .and_then(|s| s.parse::<i64>().ok())
+        .and_then(|t| DateTime::from_timestamp(t, 0))
+        .map(|t| t.with_timezone(&Local).format("%H:%M").to_string())
+        .unwrap_or_else(|| "잠시".into())
+}
+
 /// The web host for an API base ("https://api.github.com" -> "github.com",
 /// "https://ghe.corp/api/v3" -> "ghe.corp"), used with `gh auth token`.
 pub fn web_host(api: &str) -> String {
@@ -99,39 +116,51 @@ impl Client {
         }
     }
 
+    /// 403 and 429 come back as errors: rate limits as `RateLimited` (after
+    /// one short `retry-after` wait), others as `Http`.
     async fn get(&self, url: &str) -> Result<reqwest::Response, GhError> {
-        let resp = self
-            .http
-            .get(url)
-            .timeout(Duration::from_secs(30))
-            .bearer_auth(&self.token)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "Edwin-desktop")
-            .send()
-            .await
-            .map_err(|e| GhError::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status == 401 {
-            return Err(GhError::Unauthorized);
+        let mut retried = false;
+        loop {
+            let resp = self
+                .http
+                .get(url)
+                .timeout(Duration::from_secs(30))
+                .bearer_auth(&self.token)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "Edwin-desktop")
+                .send()
+                .await
+                .map_err(|e| GhError::Network(e.to_string()))?;
+            let status = resp.status().as_u16();
+            if status == 401 {
+                return Err(GhError::Unauthorized);
+            }
+            if status != 403 && status != 429 {
+                return Ok(resp);
+            }
+            let h = resp.headers().clone();
+            let retry_after = header(&h, "retry-after").and_then(|s| s.trim().parse::<u64>().ok());
+            let body = resp.text().await.unwrap_or_default();
+            let limited = status == 429
+                || retry_after.is_some()
+                || header(&h, "x-ratelimit-remaining") == Some("0")
+                || body.to_ascii_lowercase().contains("secondary rate limit");
+            if !limited {
+                return Err(GhError::Http(status, body));
+            }
+            match retry_after {
+                Some(secs) if !retried && secs <= MAX_RETRY_WAIT => {
+                    retried = true;
+                    tokio::time::sleep(Duration::from_secs(secs.max(1))).await;
+                }
+                Some(secs) => {
+                    let at = Local::now() + chrono::Duration::seconds(secs as i64);
+                    return Err(GhError::RateLimited(at.format("%H:%M").to_string()));
+                }
+                None => return Err(GhError::RateLimited(reset_time(&h))),
+            }
         }
-        let remaining = resp
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        if (status == 403 || status == 429) && remaining.as_deref() == Some("0") {
-            let reset = resp
-                .headers()
-                .get("x-ratelimit-reset")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<i64>().ok())
-                .and_then(|t| DateTime::from_timestamp(t, 0))
-                .map(|t| t.with_timezone(&Local).format("%H:%M").to_string())
-                .unwrap_or_else(|| "잠시".into());
-            return Err(GhError::RateLimited(reset));
-        }
-        Ok(resp)
     }
 
     pub async fn login(&self) -> Result<String, GhError> {
@@ -194,7 +223,7 @@ impl Client {
             reqwest::Url::parse_with_params(
                 &format!("{}/repos/{repo}/actions/runs", self.api),
                 &[
-                    ("status", "failure"),
+                    ("status", "completed"),
                     ("per_page", "100"),
                     ("exclude_pull_requests", "true"),
                     ("created", &created),
@@ -205,9 +234,12 @@ impl Client {
         );
         let mut runs = Vec::new();
         while let Some(u) = url.take() {
-            let resp = self.get(&u).await?;
+            let resp = match self.get(&u).await {
+                Err(GhError::Http(403, _)) => return Ok(RepoRuns::Skipped),
+                r => r?,
+            };
             let status = resp.status().as_u16();
-            if status == 403 || status == 404 || status == 409 {
+            if status == 404 || status == 409 {
                 return Ok(RepoRuns::Skipped);
             }
             if !resp.status().is_success() {
@@ -218,23 +250,33 @@ impl Client {
                 .json()
                 .await
                 .map_err(|e| GhError::Network(e.to_string()))?;
-            runs.extend(page.workflow_runs.into_iter().map(|r| FailedRun {
-                repo: repo.to_string(),
-                workflow: r.name.unwrap_or_else(|| "(이름 없음)".into()),
-                title: r.display_title.unwrap_or_default(),
-                branch: r.head_branch,
-                event: r.event,
-                conclusion: r.conclusion.unwrap_or_else(|| "failure".into()),
-                run_number: r.run_number,
-                created_at: r.created_at.with_timezone(&Local),
-                url: r.html_url,
-            }));
+            runs.extend(
+                page.workflow_runs
+                    .into_iter()
+                    .filter(|r| {
+                        r.conclusion
+                            .as_deref()
+                            .is_some_and(|c| FAILED_CONCLUSIONS.contains(&c))
+                    })
+                    .map(|r| FailedRun {
+                        repo: repo.to_string(),
+                        workflow: r.name.unwrap_or_else(|| "(이름 없음)".into()),
+                        title: r.display_title.unwrap_or_default(),
+                        branch: r.head_branch,
+                        event: r.event,
+                        conclusion: r.conclusion.unwrap_or_else(|| "failure".into()),
+                        run_number: r.run_number,
+                        created_at: r.created_at.with_timezone(&Local),
+                        url: r.html_url,
+                    }),
+            );
         }
         Ok(RepoRuns::Runs(runs))
     }
 
     /// Failed runs across `repos`, a few requests at a time. `progress` gets
-    /// (done, total) after each repository.
+    /// (done, total) after each repository. A repository that fails is listed
+    /// as skipped with the reason; only sign-in and rate limits stop it all.
     pub async fn failed_runs_all(
         &self,
         repos: &[Repo],
@@ -255,9 +297,14 @@ impl Client {
         let (mut failures, mut skipped, mut done) = (Vec::new(), Vec::new(), 0);
         while let Some((name, res)) = stream.next().await {
             done += 1;
-            match res? {
-                RepoRuns::Runs(r) => failures.extend(r),
-                RepoRuns::Skipped => skipped.push(name),
+            match res {
+                Ok(RepoRuns::Runs(r)) => failures.extend(r),
+                Ok(RepoRuns::Skipped) => skipped.push(name),
+                Err(e @ (GhError::Unauthorized | GhError::RateLimited(_))) => return Err(e),
+                Err(e) => {
+                    let why: String = e.to_string().chars().take(120).collect();
+                    skipped.push(format!("{name} ({why})"));
+                }
             }
             progress(done, total);
         }
