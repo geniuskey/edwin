@@ -90,15 +90,36 @@ function renderJobById(id) {
   else renderAll();
 }
 
+let composing = false;
+const deferred = new Set();
+jobsEl.addEventListener("compositionstart", () => (composing = true));
+jobsEl.addEventListener("compositionend", () => {
+  composing = false;
+  for (const id of deferred) renderJobById(id);
+  deferred.clear();
+});
+
 function renderJob(el, job) {
+  // Replacing the field mid-composition would break Korean input.
+  if (composing && el.contains(document.activeElement)) {
+    deferred.add(job.id);
+    return;
+  }
   const open = state.expanded === job.id;
   // Keep output panes scrolled to the bottom unless the user scrolled up.
   const pinnedScroll = new Map();
   el.querySelectorAll("pre.out").forEach((pre) => {
     pinnedScroll.set(pre.dataset.key, pre.scrollHeight - pre.scrollTop - pre.clientHeight < 20 ? null : pre.scrollTop);
   });
-  const typed = new Map([...el.querySelectorAll("input[id], textarea[id]")].map((i) => [i.id, i.type === "checkbox" ? i.checked : i.value]));
-  const focusedId = el.contains(document.activeElement) ? document.activeElement.id : "";
+  const promptKey = JSON.stringify(job.prompt ?? null);
+  const samePromptShown = el.dataset.prompt === promptKey;
+  el.dataset.prompt = promptKey;
+  const typed = samePromptShown
+    ? new Map([...el.querySelectorAll("input[id], textarea[id]")].map((i) => [i.id, i.type === "checkbox" ? i.checked : i.value]))
+    : new Map();
+  const active = el.contains(document.activeElement) ? document.activeElement : null;
+  const focusedId = active?.id || "";
+  const selection = active && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
   el.innerHTML = `
     <div class="job-head" data-action="toggle" role="button" tabindex="0" aria-expanded="${open}">
       <span class="badge ${job.status}">${STATUS[job.status]}</span>
@@ -114,7 +135,15 @@ function renderJob(el, job) {
     const i = el.querySelector(`#${CSS.escape(id)}`);
     if (i) i.type === "checkbox" ? (i.checked = v) : (i.value = v);
   }
-  if (focusedId) el.querySelector(`#${CSS.escape(focusedId)}`)?.focus();
+  const refocus = focusedId && el.querySelector(`#${CSS.escape(focusedId)}`);
+  if (refocus) {
+    refocus.focus();
+    if (selection && selection[0] != null) {
+      try {
+        refocus.setSelectionRange(...selection);
+      } catch {}
+    }
+  }
 }
 
 function jobBody(job) {
@@ -1038,16 +1067,31 @@ function upsert(job) {
 }
 
 let reloading = null;
+let reloadAgain = false;
 function reload() {
-  reloading ??= doReload().finally(() => (reloading = null));
+  if (reloading) {
+    reloadAgain = true;
+    return reloading;
+  }
+  reloading = (async () => {
+    do {
+      reloadAgain = false;
+      await doReload();
+    } while (reloadAgain);
+  })().finally(() => (reloading = null));
   return reloading;
 }
 
 async function doReload() {
-  const jobs = (await invoke("list_jobs")).map((j) => {
+  const snapshot = await invoke("list_jobs");
+  const ids = new Set(snapshot.map((j) => j.id));
+  const merged = snapshot.map((j) => {
     const cur = state.jobs.get(j.id);
     return isStale(j, cur) ? cur : j;
   });
+  // Running jobs announced by an event after the snapshot was taken.
+  const newer = state.order.map((id) => state.jobs.get(id)).filter((j) => j && !ids.has(j.id) && isActive(j));
+  const jobs = [...newer, ...merged];
   state.jobs = new Map(jobs.map((j) => [j.id, j]));
   state.order = jobs.map((j) => j.id);
   if (state.expanded && !state.jobs.has(state.expanded)) state.expanded = null;
@@ -1060,6 +1104,16 @@ async function doReload() {
 
 listen("job-updated", (e) => upsert(e.payload));
 listen("jobs-cleared", reload);
+listen("jobs-removed", (e) => {
+  for (const id of e.payload) {
+    state.jobs.delete(id);
+    delete state.approvals[id];
+    delete state.repoChoice[id];
+  }
+  state.order = state.order.filter((id) => state.jobs.has(id));
+  if (state.expanded && !state.jobs.has(state.expanded)) state.expanded = null;
+  renderAll();
+});
 listen("repos-indexed", () => res.query && search());
 listen("launcher-shown", async () => {
   await reload();

@@ -48,8 +48,8 @@ fn launcher_visible(app: &AppHandle) -> bool {
 }
 
 impl EventSink for TauriSink {
-    fn jobs_removed(&self, _ids: &[String]) {
-        let _ = self.app.emit("jobs-cleared", ());
+    fn jobs_removed(&self, ids: &[String]) {
+        let _ = self.app.emit("jobs-removed", ids);
     }
 
     fn job_updated(&self, job: &Job, previous: JobStatus) {
@@ -381,14 +381,22 @@ fn save_settings(
     settings: Settings,
 ) -> Result<Option<String>, String> {
     edwin_core::llm::parse_headers(&settings.llm.headers).map_err(|e| format!("추가 헤더: {e}"))?;
-    if !is_allowed_browser(&settings.browser) {
+    let previous = state.jobs.context().settings();
+    if previous.browser != settings.browser && !is_allowed_browser(&settings.browser) {
         return Err("브라우저는 Edge(msedge.exe)나 Chrome(chrome.exe)만 지정할 수 있습니다".into());
     }
-    let previous = state.jobs.context().settings();
     let hotkey_changed = previous.hotkey != settings.hotkey
         || state.hotkey.lock().unwrap().as_deref() != Some(settings.hotkey.as_str());
     let roots_changed = previous.scan_roots != settings.scan_roots;
-    let hotkey = settings.hotkey.clone();
+    let mut settings = settings;
+    let mut warning = None;
+    if hotkey_changed && let Err(e) = register_hotkey(&app, &settings.hotkey) {
+        // Keep the shortcut that works, so the next start registers it too.
+        if let Some(active) = state.hotkey.lock().unwrap().clone() {
+            settings.hotkey = active;
+        }
+        warning = Some(e);
+    }
     state
         .jobs
         .context()
@@ -397,11 +405,7 @@ fn save_settings(
     if roots_changed {
         refresh_repos(&app, std::time::Duration::ZERO);
     }
-    Ok(if hotkey_changed {
-        register_hotkey(&app, &hotkey).err()
-    } else {
-        None
-    })
+    Ok(warning)
 }
 
 #[derive(Serialize)]
@@ -596,8 +600,9 @@ fn open_path(
     if !(is_log || is_skills) {
         return Err("Edwin이 만든 로그나 스킬 폴더만 열 수 있습니다".into());
     }
+    // The shell does not open every \\?\ path; the one checked above is the same file.
     app.opener()
-        .open_path(target.display().to_string(), None::<&str>)
+        .open_path(path, None::<&str>)
         .map_err(|e| e.to_string())
 }
 
