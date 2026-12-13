@@ -74,6 +74,38 @@ impl Profile {
     }
 }
 
+/// Values from repository files that end up in install commands.
+fn safe_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+}
+
+fn safe_channel(ch: &str) -> bool {
+    !ch.is_empty()
+        && ch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// A range that is present but unreadable is ignored, with a note.
+fn range(
+    p: &mut Profile,
+    raw: Option<&str>,
+    src: &str,
+    parse: fn(&str) -> Option<Constraint>,
+) -> Option<Constraint> {
+    let raw = raw?;
+    let c = parse(raw);
+    let t = raw.trim();
+    if c.is_none() && !(t.is_empty() || t == "*" || t.eq_ignore_ascii_case("latest")) {
+        p.notes.push(format!(
+            "{src}의 버전 조건 ‘{t}’을 해석하지 못해 버전은 확인하지 않습니다."
+        ));
+    }
+    c
+}
+
 fn read(p: &Path) -> Option<String> {
     std::fs::read_to_string(p).ok()
 }
@@ -178,9 +210,15 @@ fn detect_node(root: &Path, d: &Path, p: &mut Profile) {
     let src = label(root, &pkg_path);
 
     let engines_node = pkg.pointer("/engines/node").and_then(|v| v.as_str());
+    let c = range(
+        p,
+        engines_node,
+        &format!("{src} engines.node"),
+        Constraint::npm,
+    );
     p.need(
         Tool::Node,
-        engines_node.and_then(Constraint::npm),
+        c,
         match engines_node {
             Some(_) => format!("{src} engines.node"),
             None => src.clone(),
@@ -232,8 +270,16 @@ fn detect_node(root: &Path, d: &Path, p: &mut Profile) {
         _ => None,
     };
     if let Some(tool) = pm_tool {
+        if let Some((_, ver)) = &declared
+            && !ver.is_empty()
+            && !safe_version(ver)
+        {
+            p.notes.push(format!(
+                "{src} packageManager의 버전 ‘{ver}’이 올바르지 않아 무시합니다."
+            ));
+        }
         match &declared {
-            Some((_, ver)) if !ver.is_empty() => p.need_pinned(
+            Some((_, ver)) if safe_version(ver) => p.need_pinned(
                 tool,
                 Constraint::pin(ver, false),
                 format!("{src} packageManager"),
@@ -245,7 +291,9 @@ fn detect_node(root: &Path, d: &Path, p: &mut Profile) {
             .pointer(&format!("/engines/{pm}"))
             .and_then(|v| v.as_str())
         {
-            p.need(tool, Constraint::npm(e), format!("{src} engines.{pm}"));
+            let field = format!("{src} engines.{pm}");
+            let c = range(p, Some(e), &field, Constraint::npm);
+            p.need(tool, c, field);
         }
     }
 
@@ -305,7 +353,12 @@ fn detect_rust(root: &Path, d: &Path, p: &mut Profile) {
                     .map(str::to_string)
             })
             .or_else(|| Some(t.trim().to_string()).filter(|s| !s.contains('[') && !s.is_empty()));
-        if let Some(ch) = channel {
+        if let Some(ch) = channel.as_ref().filter(|c| !safe_channel(c)) {
+            p.notes.push(format!(
+                "{}의 Rust 툴체인 ‘{ch}’이 올바르지 않아 무시합니다.",
+                label(root, &path)
+            ));
+        } else if let Some(ch) = channel {
             p.notes.push(format!(
                 "{}이 Rust 툴체인 {ch}을 지정합니다.",
                 label(root, &path)
@@ -378,8 +431,8 @@ fn detect_python(root: &Path, d: &Path, p: &mut Profile) {
             .and_then(|p| p.get("requires-python"))
             .and_then(|v| v.as_str())
         {
-            constraint = Constraint::pep440(rp);
             src = format!("{src} requires-python");
+            constraint = range(p, Some(rp), &src, Constraint::pep440);
         } else if let Some(py) = tbl
             .get("tool")
             .and_then(|t| t.get("poetry"))
@@ -387,8 +440,8 @@ fn detect_python(root: &Path, d: &Path, p: &mut Profile) {
             .and_then(|d| d.get("python"))
             .and_then(|v| v.as_str())
         {
-            constraint = Constraint::npm(py);
             src = format!("{src} tool.poetry python");
+            constraint = range(p, Some(py), &src, Constraint::npm);
         }
     }
     p.need(Tool::Python, constraint, src);
@@ -493,15 +546,14 @@ fn detect_dotnet(root: &Path, d: &Path, p: &mut Profile) {
     let sln = projects
         .iter()
         .find(|p| p.extension().is_some_and(|e| e == "sln" || e == "slnx"));
-    match sln {
-        Some(s) => p.build(
-            ".NET 빌드",
-            format!(
-                "dotnet build \"{}\"",
-                s.file_name().unwrap().to_string_lossy()
-            ),
-            d,
-        ),
+    let sln_name = sln.map(|s| s.file_name().unwrap().to_string_lossy().into_owned());
+    match sln_name {
+        Some(n) if !n.contains(['"', '%', '!', '^']) => {
+            p.build(".NET 빌드", format!("dotnet build \"{n}\""), d)
+        }
+        Some(n) => p.notes.push(format!(
+            "솔루션 파일 이름 ‘{n}’에 명령에 쓸 수 없는 문자가 있어 빌드 명령을 만들지 않았습니다."
+        )),
         None if !projects.is_empty() => p.build(".NET 빌드", "dotnet build", d),
         None => {}
     }
@@ -528,7 +580,7 @@ fn detect_java(root: &Path, d: &Path, p: &mut Profile) {
             p.need(Tool::Maven, None, label(root, &pom));
         }
         let mvn = match (wrapper, cfg!(windows)) {
-            (true, true) => "mvnw.cmd",
+            (true, true) => r".\mvnw.cmd",
             (true, false) => "./mvnw",
             _ => "mvn",
         };
@@ -557,7 +609,7 @@ fn detect_java(root: &Path, d: &Path, p: &mut Profile) {
             p.need(Tool::Gradle, None, label(root, &g));
         }
         let cmd = match (wrapper, cfg!(windows)) {
-            (true, true) => "gradlew.bat",
+            (true, true) => r".\gradlew.bat",
             (true, false) => "./gradlew",
             _ => "gradle",
         };
@@ -722,6 +774,28 @@ mod tests {
         );
         assert!(p.requirements.iter().all(|r| r.tool != Tool::Maven));
         assert_eq!(p.builds[0].cwd, d.join("backend"));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn unsafe_values_are_ignored() {
+        let d = tmp();
+        std::fs::write(
+            d.join("package.json"),
+            r#"{"packageManager":"pnpm@9.0.0&calc","engines":{"node":">=18 <20 &&"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(d.join("src-tauri")).unwrap();
+        std::fs::write(d.join("src-tauri/Cargo.toml"), "[package]\nname='app'\n").unwrap();
+        std::fs::write(d.join("src-tauri/rust-toolchain"), "stable & calc\n").unwrap();
+        let p = analyze(&d);
+        let pnpm = req(&p, Tool::Pnpm);
+        assert!(pnpm.pin.is_none() && pnpm.constraint.is_none());
+        assert!(req(&p, Tool::Node).constraint.is_none());
+        assert!(p.rust_toolchain.is_none());
+        assert_eq!(p.notes.len(), 3, "{:?}", p.notes);
+        assert!(safe_version("4.1.0-rc.1+sha") && safe_channel("nightly-2024-01-01"));
+        assert!(!safe_version("1.0;x") && !safe_channel("1.80 x"));
         std::fs::remove_dir_all(d).ok();
     }
 

@@ -13,6 +13,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const TAIL_LINES: usize = 120;
+/// How long to keep reading after the command exits: a daemon it started
+/// (Gradle, MSBuild nodes) may hold the output pipes open for good.
+const DRAIN: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -155,8 +158,87 @@ fn shell_command(cmdline: &str) -> Command {
     }
 }
 
-async fn kill_tree(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
+/// Windows job holding the command and everything it starts, so cancel
+/// reaches grandchildren that outlived their parent, and closing Edwin ends
+/// the build.
+#[cfg(windows)]
+struct ProcessJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for ProcessJob {}
+
+#[cfg(windows)]
+unsafe impl Sync for ProcessJob {}
+
+#[cfg(windows)]
+impl ProcessJob {
+    fn assign(child: &tokio::process::Child) -> Option<Self> {
+        use windows_sys::Win32::System::JobObjects::*;
+        let process = child.raw_handle()?;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let job = Self(job);
+            (job.set_kill_on_close(true) && AssignProcessToJobObject(job.0, process as _) != 0)
+                .then_some(job)
+        }
+    }
+
+    fn set_kill_on_close(&self, on: bool) -> bool {
+        use windows_sys::Win32::System::JobObjects::*;
+        unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            if on {
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            SetInformationJobObject(
+                self.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+        }
+    }
+
+    fn terminate(&self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+
+    /// After a normal exit: leave daemons the command started running.
+    fn release(self) {
+        self.set_kill_on_close(false);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct ProcessJob;
+
+#[cfg(not(windows))]
+impl ProcessJob {
+    fn assign(_: &tokio::process::Child) -> Option<Self> {
+        None
+    }
+    fn terminate(&self) {}
+    fn release(self) {}
+}
+
+async fn kill_tree(child: &mut tokio::process::Child, job: Option<&ProcessJob>) {
+    if let Some(job) = job {
+        job.terminate();
+    } else if let Some(pid) = child.id() {
         #[cfg(windows)]
         {
             let mut k = Command::new("taskkill.exe");
@@ -227,12 +309,19 @@ pub async fn run(
     // No stdin, and no Git credential prompt nobody could answer. (Not CI=1:
     // some builds turn warnings into errors under CI.)
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    // cmd.exe would otherwise run a "git.bat" or "npm.cmd" planted in the
+    // repository before the real tool on PATH.
+    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    // Build servers that outlive the build and keep its output pipes open.
+    cmd.env("MSBUILDDISABLENODEREUSE", "1");
+    cmd.env("UseSharedCompilation", "false");
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
+    let job = ProcessJob::assign(&child);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let out = child
         .stdout
@@ -274,8 +363,16 @@ pub async fn run(
     };
     tokio::pin!(sleep_until);
 
+    let drain = tokio::time::sleep(Duration::from_secs(u32::MAX as u64));
+    tokio::pin!(drain);
     let mut lines_open = true;
+    let mut exited = None;
     let status = loop {
+        if let Some(status) = exited
+            && !lines_open
+        {
+            break status;
+        }
         tokio::select! {
             line = rx.recv(), if lines_open => match line {
                 Some(line) => {
@@ -289,20 +386,27 @@ pub async fn run(
                 }
                 None => lines_open = false,
             },
-            status = child.wait(), if !lines_open => break status?,
+            status = child.wait(), if exited.is_none() => {
+                exited = Some(status?);
+                drain.as_mut().reset(tokio::time::Instant::now() + DRAIN);
+            }
+            _ = &mut drain, if exited.is_some() => lines_open = false,
             _ = opts.cancel.cancelled() => {
-                kill_tree(&mut child).await;
+                kill_tree(&mut child, job.as_ref()).await;
                 if let Some(f) = log.as_mut() { let _ = f.write_all("\n# 사용자가 취소함\n".as_bytes()).await; }
                 return Err(RunError::Cancelled);
             }
             _ = &mut sleep_until => {
-                kill_tree(&mut child).await;
+                kill_tree(&mut child, job.as_ref()).await;
                 return Err(RunError::Timeout);
             }
         }
     };
     for h in [out, err].into_iter().flatten() {
-        let _ = h.await;
+        h.abort();
+    }
+    if let Some(job) = job {
+        job.release();
     }
     if let Some(f) = log.as_mut() {
         let _ = f
@@ -374,7 +478,33 @@ mod tests {
         assert!(out.tail.contains("hello") && out.tail.contains("oops"));
     }
 
-    #[cfg(unix)]
+    #[tokio::test]
+    async fn returns_when_a_grandchild_keeps_the_pipes_open() {
+        let env = ShellEnv::new();
+        let cancel = CancellationToken::new();
+        let cmd = if cfg!(windows) {
+            "start /b ping -n 8 127.0.0.1 >nul & echo done"
+        } else {
+            "(sleep 8 &) ; echo done"
+        };
+        let started = std::time::Instant::now();
+        let out = run(
+            cmd,
+            RunOptions {
+                cwd: None,
+                env: &env,
+                cancel: &cancel,
+                log_path: None,
+                timeout: Some(Duration::from_secs(20)),
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(out.success() && out.tail.contains("done"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[tokio::test]
     async fn cancel_kills_the_process() {
         let env = ShellEnv::new();
@@ -386,7 +516,11 @@ mod tests {
         });
         let started = std::time::Instant::now();
         let r = run(
-            "sleep 30",
+            if cfg!(windows) {
+                "ping -n 30 127.0.0.1"
+            } else {
+                "sleep 30"
+            },
             RunOptions {
                 cwd: None,
                 env: &env,
