@@ -121,7 +121,7 @@
     if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
       const t = (el.type || "").toLowerCase();
       if (t === "checkbox" || t === "radio") s += el.checked ? " checked" : " unchecked";
-      else if (t === "password") s += el.value ? ' value="••••"' : "";
+      else if (secret(el)) s += el.value ? ' value="••••"' : "";
       else if (!["button", "submit", "reset", "image"].includes(t) && el.value) s += ` value=${q(el.value)}`;
     } else if (el.tagName === "SELECT") {
       const o = el.selectedOptions?.[0];
@@ -212,15 +212,52 @@
     return { text };
   }
 
+  // Parent in the composed tree: out of a shadow root to its host.
+  const up = (n) => n.parentElement || (n.parentNode?.nodeType === 11 ? n.parentNode.host : null);
+  const closest = (el, sel) => {
+    for (let n = el; n; n = up(n)) if (n.matches(sel)) return n;
+    return null;
+  };
   const pointerAncestor = (el) => {
-    for (let n = el, i = 0; n && n.nodeType === 1 && i < 6; n = n.parentElement, i++) {
+    for (let n = el, i = 0; n && n.nodeType === 1 && i < 6; n = up(n), i++) {
       if (n.tagName === "BODY" || n.tagName === "HTML") return null;
       if (n.ownerDocument.defaultView.getComputedStyle(n).cursor === "pointer") return n;
     }
     return null;
   };
+  // Labels of the shadow hosts around an element: a component's name is often
+  // on its host, not on the button inside it.
+  const hostLabels = (el) => {
+    const out = [];
+    for (let n = el; n; n = up(n)) {
+      if (n.parentNode?.nodeType !== 11) continue;
+      const h = n.parentNode.host;
+      const l = h.getAttribute("aria-label") || h.getAttribute("title");
+      if (l) out.push(l);
+    }
+    return out.join(" ");
+  };
   const SECRET = /\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)/i;
-  const secret = (el) => el.tagName === "INPUT" && ((el.type || "").toLowerCase() === "password" || SECRET.test(el.getAttribute("autocomplete") || ""));
+  const SECRET_NAME = /(?<![a-z])(pass(word|wd|code|phrase)?|pwd|otp|cvc|cvv|csc|pin)(?![a-z])|card.?num|one.?time|비밀번호|인증\s*번호|보안\s*코드|카드\s*번호/;
+  const TEXT_LIKE = (t) => !["button", "submit", "reset", "checkbox", "radio", "image", "file", "hidden", "range", "color"].includes(t);
+  // Fields once seen as password fields stay secret after a "show password" toggle.
+  const wasSecret = new WeakSet();
+  const secret = (el) => {
+    if (el.tagName !== "INPUT") return false;
+    const t = (el.type || "").toLowerCase();
+    if (t === "password") {
+      wasSecret.add(el);
+      return true;
+    }
+    if (wasSecret.has(el) || SECRET.test(el.getAttribute("autocomplete") || "")) return true;
+    if (!TEXT_LIKE(t)) return false;
+    const words = ["name", "id", "placeholder", "aria-label", "autocomplete"].map((a) => el.getAttribute(a) || "").join(" ");
+    return SECRET_NAME.test(words.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase());
+  };
+  for (const el of document.querySelectorAll("input[type=password]")) wasSecret.add(el);
+  new MutationObserver((ms) => {
+    for (const m of ms) if (m.oldValue?.toLowerCase() === "password") wasSecret.add(m.target);
+  }).observe(document, { subtree: true, attributes: true, attributeFilter: ["type"], attributeOldValue: true });
   // A frame Edwin cannot look into (cross-origin): what happens inside is unknown.
   const opaque = (el) => {
     if (!el || !["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(el.tagName)) return false;
@@ -228,19 +265,23 @@
   };
   const describe = (el) => {
     if (!el || el.nodeType !== 1) return null;
-    const form = el.closest("form");
+    const form = el.form?.nodeType === 1 ? el.form : closest(el, "form");
     const t = (el.type || "").toLowerCase();
     const rl = role(el);
     const editable = el.tagName === "TEXTAREA" || el.isContentEditable || (el.tagName === "INPUT" && !["button", "submit", "reset", "checkbox", "radio", "image", "file"].includes(t));
-    let clickable = el.closest("a[href], button, input, select, textarea, summary, label, [role=button], [role=link], [role=menuitem], [role=tab], [role=option], [role=checkbox], [role=switch], [onclick]");
+    let clickable = closest(el, "a[href], button, input, select, textarea, summary, label, [role=button], [role=link], [role=menuitem], [role=tab], [role=option], [role=checkbox], [role=switch], [onclick]");
     if (!clickable && !editable) clickable = pointerAncestor(el);
     const target = clickable || el;
     const crl = clickable ? role(clickable) : "generic";
+    const hosts = hostLabels(target);
     // A plain element's text is not a control's name: only its own words count.
-    const label = clickable || editable ? name(target) : ownText(el);
+    const label = (clickable || editable ? name(target) : ownText(el)).trim() || hosts;
+    const method = form ? (form.getAttribute("method") || "").toLowerCase() : null;
+    const searchy = (n) => (n.type || "").toLowerCase() === "search" || role(n) === "searchbox" || /search|검색|query|keyword|^q$/i.test(`${n.name || ""} ${n.id || ""} ${n.getAttribute("aria-label") || ""} ${n.placeholder || ""}`);
     return {
       role: crl,
       name: clean(label, 80),
+      hosts: clean(hosts, 200),
       clickable: !!clickable,
       tag: target.tagName,
       type: (target.type || "").toLowerCase(),
@@ -251,10 +292,11 @@
       multiline: el.tagName === "TEXTAREA" || (el.isContentEditable && rl !== "searchbox"),
       password: secret(el),
       inForm: !!form,
-      formMethod: form ? (form.getAttribute("method") || "get").toLowerCase() : null,
-      formSearch: form ? form.getAttribute("role") === "search" || !!form.querySelector("input[type=search]") : false,
-      isSubmit: (target.tagName === "BUTTON" && (target.getAttribute("type") || "submit") === "submit" && !!target.closest("form")) || (target.tagName === "INPUT" && ["submit", "image"].includes((target.type || "").toLowerCase())),
-      searchy: t === "search" || rl === "searchbox" || /search|검색|query|^q$/i.test(`${el.name || ""} ${el.id || ""} ${el.getAttribute("aria-label") || ""} ${el.placeholder || ""}`),
+      // "" when the form names no method: scripts often send it as a POST.
+      formMethod: method,
+      formSearch: form ? !!closest(form, "[role=search]") || !!form.querySelector("input[type=search]") || (method !== "post" && !form.querySelector("input[type=password], textarea") && [...form.querySelectorAll("input")].some((i) => TEXT_LIKE((i.type || "").toLowerCase()) && searchy(i))) : false,
+      isSubmit: (target.tagName === "BUTTON" && (target.getAttribute("type") || "submit") === "submit" && !!(target.form || closest(target, "form"))) || (target.tagName === "INPUT" && ["submit", "image"].includes((target.type || "").toLowerCase())),
+      searchy: searchy(el),
     };
   };
 
@@ -298,20 +340,43 @@
     point(r) {
       const el = resolve(r);
       if (!el) return { error: "stale" };
-      let b = absRect(el);
+      // Elements without a box (display: contents, visually hidden inputs)
+      // are clicked through a child or their label.
+      const big = (n) => { const b = absRect(n); return b.w >= 2 && b.h >= 2; };
+      const box = big(el) ? el : [...el.querySelectorAll("*")].slice(0, 200).find(big) || [...(el.labels || [])].find(big) || el;
+      let b = absRect(box);
       if (b.y < 0 || b.y + b.h > innerHeight || b.x < 0 || b.x + b.w > innerWidth) {
-        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-        b = absRect(el);
+        box.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        b = absRect(box);
       }
-      const x = b.x + b.w / 2, y = b.y + b.h / 2;
-      const at = elementAt(x, y);
-      const hit = within(el, at) || at?.closest?.("label")?.control === el;
-      return { x, y, hit, desc: describe(el) };
+      const hits = (x, y) => {
+        const at = elementAt(x, y);
+        return { at, ok: within(el, at) || within(box, at) || at?.closest?.("label")?.control === el };
+      };
+      let x = b.x + b.w / 2, y = b.y + b.h / 2;
+      let h = hits(x, y);
+      // A link wrapped over two lines: its bounding box center may miss it.
+      const first = box.getClientRects()[0];
+      if (!h.ok && first) {
+        const own = box.getBoundingClientRect();
+        const fx = first.left + b.x - own.left + first.width / 2, fy = first.top + b.y - own.top + first.height / 2;
+        const h2 = hits(fx, fy);
+        if (h2.ok) [x, y, h] = [fx, fy, h2];
+      }
+      let why = "";
+      if (!h.ok) {
+        const d = h.at && describe(h.at);
+        why = !h.at ? "nothing is at its position (it may be off-screen or have no size)"
+          : opaque(h.at) ? "its position is inside a cross-origin frame Edwin cannot inspect"
+          : `another element is on top of it there (${d?.role || "element"} "${d?.name || h.at.tagName.toLowerCase()}"), such as an overlay or dialog`;
+      }
+      return { x, y, hit: h.ok, why, desc: describe(el) };
     },
     describeRef: (r) => describe(resolve(r)),
     describeAt: (x, y) => describe(elementAt(x, y)),
     describeFocused: () => describe(focused()),
-    focusedIsPassword: () => { const f = focused(); return !!f && (secret(f) || opaque(f)); },
+    secretAt: (x, y) => { const el = elementAt(x, y); return !!el && (secret(el) || opaque(el)); },
+    focusedSecret: () => { const f = focused(); return !f ? "" : opaque(f) ? "frame" : secret(f) ? "password" : ""; },
     scrollAt(x, y, dx, dy) {
       let el = elementAt(x, y);
       while (el && el.nodeType === 1) {
@@ -339,7 +404,8 @@
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
       };
-      if (secret(el) || opaque(el)) return { error: "password" };
+      if (opaque(el)) return { error: "frame" };
+      if (secret(el)) return { error: "password" };
       if (el.tagName === "SELECT") {
         const want = String(value).trim().toLowerCase();
         const opt = [...el.options].find((o) => o.value.toLowerCase() === want) || [...el.options].find((o) => o.text.trim().toLowerCase() === want);

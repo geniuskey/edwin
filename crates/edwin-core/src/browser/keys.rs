@@ -183,9 +183,19 @@ pub fn activates(c: &Chord) -> bool {
     c.key.key == "Enter" || c.key.key == " "
 }
 
-/// Keys that move focus to another element before a later key acts on it.
+/// Keys that move focus (or a selection) to another element before a later
+/// key acts on it.
 pub fn moves_focus(c: &Chord) -> bool {
-    c.key.key == "Tab" || c.key.key.starts_with("Arrow")
+    matches!(
+        c.key.key.as_str(),
+        "Tab" | "Home" | "End" | "PageUp" | "PageDown"
+    ) || c.key.key.starts_with("Arrow")
+}
+
+/// Keys that only move around the page: Tab, arrows, Home/End, PageUp/Down
+/// and Escape, at most with Shift.
+pub fn navigation(c: &Chord) -> bool {
+    c.modifiers & !SHIFT == 0 && (moves_focus(c) || c.key.key == "Escape")
 }
 
 /// Alt+key triggers a page's access keys.
@@ -193,19 +203,17 @@ pub fn access_key(c: &Chord) -> bool {
     c.modifiers & ALT != 0 && c.key.text.as_deref().is_some_and(|t| t != "\r")
 }
 
-/// Whether the sequence puts characters into the focused field: printable
-/// keys, Space or a paste.
-pub fn enters_text(seq: &[Chord]) -> bool {
-    seq.iter().any(|c| {
-        let k = c.key.key.as_str();
-        if c.modifiers & (CTRL | META) != 0 {
-            k.eq_ignore_ascii_case("v")
-        } else if c.modifiers & SHIFT != 0 && k == "Insert" {
-            true
-        } else {
-            c.modifiers & ALT == 0 && c.key.text.as_deref().is_some_and(|t| t != "\r")
-        }
-    })
+/// Whether the chord puts characters into the focused field: a printable
+/// key, Space or a paste.
+pub fn chord_enters_text(c: &Chord) -> bool {
+    let k = c.key.key.as_str();
+    if c.modifiers & (CTRL | META) != 0 {
+        k.eq_ignore_ascii_case("v")
+    } else if c.modifiers & SHIFT != 0 && k == "Insert" {
+        true
+    } else {
+        c.modifiers & ALT == 0 && c.key.text.as_deref().is_some_and(|t| t != "\r")
+    }
 }
 
 #[cfg(test)]
@@ -232,7 +240,7 @@ mod tests {
 
     #[test]
     fn detects_text_entry() {
-        let t = |s: &str| enters_text(&parse_sequence(s).unwrap());
+        let t = |s: &str| parse_sequence(s).unwrap().iter().any(chord_enters_text);
         assert!(t("a"));
         assert!(t("shift+1"));
         assert!(t("Space"));
@@ -242,5 +250,19 @@ mod tests {
         assert!(!t("Tab Backspace ctrl+a"));
         assert!(access_key(&parse_sequence("alt+s").unwrap()[0]));
         assert!(!access_key(&parse_sequence("alt+Enter").unwrap()[0]));
+    }
+
+    #[test]
+    fn classifies_navigation() {
+        let one = |s: &str| parse_sequence(s).unwrap().remove(0);
+        for k in ["Home", "End", "PageUp", "PageDown", "Tab", "Down"] {
+            assert!(moves_focus(&one(k)), "{k}");
+        }
+        assert!(navigation(&one("shift+Tab")));
+        assert!(navigation(&one("Escape")));
+        assert!(!navigation(&one("Delete")));
+        assert!(!navigation(&one("e")));
+        assert!(!navigation(&one("ctrl+End")));
+        assert!(!navigation(&one("Enter")));
     }
 }

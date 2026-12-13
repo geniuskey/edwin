@@ -413,6 +413,8 @@ pub struct Preview {
     pub what: String,
     pub url: String,
     pub host: String,
+    /// Host a clicked link leads to, when it is a link.
+    pub link_host: String,
 }
 
 pub struct Output {
@@ -973,7 +975,10 @@ impl Browser {
                 }
                 if exact && v["hit"] != json!(true) {
                     return Err(format!(
-                        "Error: {r} is covered by another element (an overlay or dialog?) and was not clicked. Re-read the page or take a screenshot."
+                        "Error: {r} was not clicked: {}. Re-read the page or take a screenshot.",
+                        v["why"]
+                            .as_str()
+                            .unwrap_or("it cannot be hit at its position")
                     ));
                 }
                 Ok((
@@ -1102,11 +1107,12 @@ impl Browser {
             consequential: false,
             activates: false,
             what: describe_call(name, input),
+            link_host: String::new(),
             url,
             host,
         };
         match name {
-            "left_click" | "double_click" | "triple_click" => {
+            "left_click" | "double_click" | "triple_click" | "middle_click" => {
                 if let Some(d) = self.describe_target(tab_id, &input["target"]).await {
                     p.what = format!(
                         "{} ‘{}’ 클릭",
@@ -1114,6 +1120,18 @@ impl Browser {
                         d["name"].as_str().unwrap_or("")
                     );
                     p.consequential = click_is_consequential(&d);
+                    p.link_host = link_host(&p.url, &d);
+                }
+            }
+            "form_input" => {
+                let d = self.describe_target(tab_id, &input["target"]).await;
+                (p.consequential, p.activates) = form_input_risk(d.as_ref());
+                if let Some(d) = d {
+                    p.what = format!(
+                        "{} ‘{}’ 입력",
+                        role_ko(d["role"].as_str().unwrap_or("")),
+                        d["name"].as_str().unwrap_or("")
+                    );
                 }
             }
             "left_click_drag" => {
@@ -1131,9 +1149,7 @@ impl Browser {
             }
             "key" => {
                 if let Ok(seq) = keys::parse_sequence(input["text"].as_str().unwrap_or_default())
-                    && seq
-                        .iter()
-                        .any(|c| keys::activates(c) || keys::access_key(c))
+                    && !seq.iter().all(keys::navigation)
                 {
                     let d = self
                         .js(tab_id, "__edwin.describeFocused()")
@@ -1190,6 +1206,10 @@ impl Browser {
         {
             return Output::error(format!("Error: No tab with tab_id {t}. Use list_tabs."));
         }
+        let acted = self
+            .tab(tab_id.as_deref())
+            .ok()
+            .map(|t| t.session_id.clone());
         let result = self.run(name, input, tab_id.as_deref()).await;
         let dialogs = if matches!(result, Ok(Step::Tabs(_))) {
             vec![]
@@ -1198,6 +1218,7 @@ impl Browser {
         };
         let mut out = match result {
             Err(e) => {
+                let _ = self.sync_tabs().await;
                 let msg = e.to_string();
                 Output::error(if msg.starts_with("Error:") {
                     msg
@@ -1250,15 +1271,38 @@ impl Browser {
             }
         };
         for d in dialogs {
-            let (kind, text) = d.split_once(": ").unwrap_or(("dialog", &d));
-            let how = if kind == "alert" {
+            let how = if d.accepted {
                 "accepted"
             } else {
                 "dismissed (cancel)"
             };
-            out.content.push(json!({"type": "text", "text": format!("The page opened a JavaScript {kind} dialog, which was {how}: {text:?}")}));
+            let page = match self
+                .tabs
+                .iter()
+                .find(|t| Some(&t.session_id) == d.session_id.as_ref())
+            {
+                Some(t) if Some(&t.session_id) != acted.as_ref() => {
+                    format!("The page in {}", t.tab_id)
+                }
+                _ => "The page".into(),
+            };
+            out.content.push(json!({"type": "text", "text": format!("{page} opened a JavaScript {} dialog, which was {how}: {:?}", d.kind, d.text)}));
         }
         out
+    }
+
+    /// Accept confirm dialogs while an action the user approved runs.
+    pub fn set_approved(&self, on: bool) {
+        self.cdp.set_approved(on);
+    }
+
+    /// URL of a tab (None: the active one).
+    pub fn tab_url(&self, tab_id: Option<&str>) -> String {
+        self.tab(tab_id).map(|t| t.url.clone()).unwrap_or_default()
+    }
+
+    pub fn active_tab(&self) -> Option<String> {
+        self.active.clone()
     }
 
     async fn run(&mut self, name: &str, input: &Value, tab_id: Option<&str>) -> Result<Step> {
@@ -1357,6 +1401,15 @@ impl Browser {
                     .point(tab_id, &to, true)
                     .await
                     .map_err(|e| anyhow!(e))?;
+                if self
+                    .js(tab_id, &format!("__edwin.secretAt({x1}, {y1})"))
+                    .await?
+                    == json!(true)
+                {
+                    bail!(
+                        "Error: Dropping onto a password, code or card field, or into a frame Edwin cannot inspect, is not allowed. Ask the user with ask_user."
+                    );
+                }
                 self.mouse(tab_id, "mouseMoved", (x0, y0), "none", 0, 0)
                     .await?;
                 self.mouse(tab_id, "mousePressed", (x0, y0), "left", 1, 0)
@@ -1432,11 +1485,7 @@ impl Browser {
                 done(format!("Scrolled {r} into view."))
             }
             "type" => {
-                if self.js(tab_id, "__edwin.focusedIsPassword()").await? == json!(true) {
-                    bail!(
-                        "Error: Typing into password fields is not allowed. Ask the user to log in themselves with ask_user."
-                    );
-                }
+                self.refuse_secret_focus(tab_id).await?;
                 let text = s("text");
                 let sess = self.session(tab_id).await?;
                 self.cdp
@@ -1447,13 +1496,6 @@ impl Browser {
             "key" => {
                 let text = s("text");
                 let seq = keys::parse_sequence(&text).map_err(|e| anyhow!("Error: {e}"))?;
-                if keys::enters_text(&seq)
-                    && self.js(tab_id, "__edwin.focusedIsPassword()").await? == json!(true)
-                {
-                    bail!(
-                        "Error: Typing into password fields is not allowed. Ask the user to log in themselves with ask_user."
-                    );
-                }
                 let repeat = input
                     .get("repeat")
                     .and_then(Value::as_u64)
@@ -1462,6 +1504,10 @@ impl Browser {
                 let sess = self.session(tab_id).await?;
                 for _ in 0..repeat {
                     for c in &seq {
+                        // Focus may have moved (Tab, an auto-advancing code field).
+                        if keys::chord_enters_text(c) {
+                            self.refuse_secret_focus(tab_id).await?;
+                        }
                         let (down, up) = keys::events(c);
                         self.cdp
                             .call("Input.dispatchKeyEvent", down, Some(&sess))
@@ -1527,8 +1573,9 @@ impl Browser {
                 match v["error"].as_str() {
                     Some("stale") => bail!(stale(&r)),
                     Some("password") => bail!(
-                        "Error: Filling password fields is not allowed. Ask the user to log in themselves with ask_user."
+                        "Error: Filling password, one-time code or card fields is not allowed. Ask the user to fill it in themselves with ask_user."
                     ),
+                    Some("frame") => bail!(FRAME_INPUT),
                     Some(e) => bail!("Error: {e}"),
                     None => done(v["ok"].as_str().unwrap_or("Done.").to_string()),
                 }
@@ -1584,6 +1631,18 @@ impl Browser {
                 Ok(Step::Tabs(vec![]))
             }
             other => bail!("Error: Unknown browser action {other}."),
+        }
+    }
+
+    /// Fail when typing would reach a password, code or card field, or a
+    /// cross-origin frame whose focused field Edwin cannot see.
+    async fn refuse_secret_focus(&mut self, tab_id: Option<&str>) -> Result<()> {
+        match self.js(tab_id, "__edwin.focusedSecret()").await?.as_str() {
+            Some("password") => bail!(
+                "Error: Typing into password, one-time code or card fields is not allowed. Ask the user to fill it in themselves with ask_user."
+            ),
+            Some("frame") => bail!(FRAME_INPUT),
+            _ => Ok(()),
         }
     }
 
@@ -1717,24 +1776,81 @@ static RISKY: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Link targets that act when opened (GET logouts, unsubscribe links).
+static RISKY_HREF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(^|[/?&=_.\-])(log-?out|sign-?out|delete|destroy|remove|unsubscribe|cancel|deactivate|withdraw)([/?&=_.\-#]|$)",
+    )
+    .unwrap()
+});
+
+const FRAME_INPUT: &str = "Error: The focused field is inside a cross-origin frame Edwin cannot inspect, so it cannot tell whether it is a password or card field and did not type there. Navigate to the frame's page directly, or ask the user with ask_user.";
+
+/// A link's own href, when it leads somewhere (not "#" or javascript:).
+fn real_href(d: &Value) -> Option<&str> {
+    let href = d["href"].as_str().unwrap_or_default().trim();
+    (d["role"] == "link"
+        && !href.is_empty()
+        && !href.starts_with('#')
+        && !href.to_ascii_lowercase().starts_with("javascript:"))
+    .then_some(href)
+}
+
 fn click_is_consequential(d: &Value) -> bool {
     let name = d["name"].as_str().unwrap_or_default();
     let role = d["role"].as_str().unwrap_or_default();
-    let href = d["href"].as_str().unwrap_or_default();
     let method = d["dataMethod"].as_str().unwrap_or_default();
     // Inside a cross-origin frame: the target is unknown.
-    if d["opaque"] == json!(true) || RISKY.is_match(name) || !matches!(method, "" | "get") {
+    if d["opaque"] == json!(true) || !matches!(method, "" | "get") {
         return true;
     }
-    // Plain links only navigate.
-    if role == "link" && !href.is_empty() && !href.starts_with("javascript:") && href != "#" {
-        return false;
+    // Plain links only navigate: their address tells, not their text.
+    if let Some(href) = real_href(d) {
+        return RISKY_HREF.is_match(href);
     }
-    if d["isSubmit"] == json!(true) && d["formMethod"] == "post" && d["formSearch"] != json!(true) {
+    if RISKY.is_match(name) || RISKY.is_match(d["hosts"].as_str().unwrap_or_default()) {
+        return true;
+    }
+    if d["isSubmit"] == json!(true)
+        && !matches!(d["formMethod"].as_str(), Some("get" | "dialog"))
+        && d["formSearch"] != json!(true)
+    {
         return true;
     }
     // An unlabeled button could be anything (a paper-plane "send" icon).
     name.trim().is_empty() && role == "button"
+}
+
+/// Host a link click opens, resolved against the page URL.
+fn link_host(page: &str, d: &Value) -> String {
+    real_href(d)
+        .and_then(|h| reqwest::Url::parse(page).ok()?.join(h).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// A `form_input` call on `d`: (consequential, activates). Setting a text
+/// field is like typing; checking, choosing or sliding fires the page's
+/// change handlers.
+fn form_input_risk(d: Option<&Value>) -> (bool, bool) {
+    let Some(d) = d else {
+        return (false, true);
+    };
+    if d["opaque"] == json!(true) {
+        return (true, true);
+    }
+    let text = d["editable"] == json!(true)
+        && d["tag"] != "SELECT"
+        && !matches!(d["type"].as_str(), Some("range" | "color"));
+    if text {
+        return (false, false);
+    }
+    let name = d["name"].as_str().unwrap_or_default();
+    (
+        RISKY.is_match(name) || RISKY.is_match(d["hosts"].as_str().unwrap_or_default()),
+        true,
+    )
 }
 
 fn enter_is_consequential(d: &Value) -> bool {
@@ -1750,7 +1866,8 @@ fn enter_is_consequential(d: &Value) -> bool {
         // Chat boxes send on Enter.
         return true;
     }
-    if d["inForm"] == json!(true) && d["formMethod"] == "post" {
+    // A form without a method is often sent by script as a POST.
+    if d["inForm"] == json!(true) && !matches!(d["formMethod"].as_str(), Some("get" | "dialog")) {
         return true;
     }
     Regex::new(r"(?i)(메시지|댓글|답장|답글|채팅|message|comment|reply|chat)")
@@ -1769,23 +1886,35 @@ fn is_search_field(d: &Value) -> bool {
 
 /// A `key` call on the focused element `d` (null: none): whether it is
 /// consequential, and whether it activates anything but a search field.
-/// Keys that move focus before Enter or Space make the element that receives
-/// it unknown here.
+/// Outside a text field any key but navigation may be a site's shortcut
+/// (Delete, "e", "#"). Keys that move focus before others make the element
+/// that receives them unknown here.
 fn key_risk(seq: &[keys::Chord], repeat: u64, d: &Value) -> (bool, bool) {
     let n = seq.len() * repeat.clamp(1, 100) as usize;
     let all: Vec<&keys::Chord> = seq.iter().cycle().take(n).collect();
     if all.iter().any(|c| keys::access_key(c)) {
         return (true, true);
     }
-    let Some(last) = all.iter().rposition(|c| keys::activates(c)) else {
+    let Some(last) = all.iter().rposition(|c| !keys::navigation(c)) else {
         return (false, false);
     };
-    if all[..last].iter().any(|c| keys::moves_focus(c)) {
+    let editable = d["editable"] == json!(true);
+    let unknown = if editable {
+        all[..last].iter().any(|c| c.key.key == "Tab")
+            || all
+                .iter()
+                .rposition(|c| keys::activates(c))
+                .is_some_and(|a| all[..a].iter().any(|c| keys::moves_focus(c)))
+    } else {
+        all.iter()
+            .any(|c| !keys::navigation(c) && !keys::activates(c))
+            || all[..last].iter().any(|c| !keys::activates(c))
+    };
+    if unknown {
         return (true, true);
     }
     let enter = all.iter().any(|c| c.key.key == "Enter");
     let space = all.iter().any(|c| c.key.key == " ");
-    let editable = d["editable"] == json!(true);
     let consequential = !d.is_null()
         && ((enter && enter_is_consequential(d))
             || (space && !editable && click_is_consequential(d)));
@@ -1950,8 +2079,35 @@ mod tests {
     fn classifies_clicks() {
         let send = json!({"role": "button", "name": "보내기", "isSubmit": false});
         assert!(click_is_consequential(&send));
-        let link = json!({"role": "link", "name": "다음 글 보기", "href": "/next"});
+        let link = json!({"role": "link", "name": "삭제된 글 보기", "href": "/trash"});
         assert!(!click_is_consequential(&link));
+        for (name, href) in [
+            ("댓글 12", "/post/1#comments"),
+            ("예약 현황", "/reservations"),
+            ("post", "https://blog.example.com/post/42"),
+        ] {
+            let l = json!({"role": "link", "name": name, "href": href});
+            assert!(!click_is_consequential(&l), "{name}");
+        }
+        for href in [
+            "/logout",
+            "/account/delete?id=3",
+            "?action=unsubscribe",
+            "/auth/sign-out",
+        ] {
+            let l = json!({"role": "link", "name": "계정", "href": href});
+            assert!(click_is_consequential(&l), "{href}");
+        }
+        let js_link = json!({"role": "link", "name": "삭제", "href": "javascript:void(0)"});
+        assert!(click_is_consequential(&js_link));
+        let hash_link = json!({"role": "link", "name": "Delete", "href": "#"});
+        assert!(click_is_consequential(&hash_link));
+        let shadow = json!({"role": "button", "name": "", "hosts": "게시하기"});
+        assert!(click_is_consequential(&shadow));
+        let spa_submit = json!({"role": "button", "name": "Continue", "isSubmit": true, "formMethod": "", "formSearch": false});
+        assert!(click_is_consequential(&spa_submit));
+        let spa_search = json!({"role": "button", "name": "Go", "isSubmit": true, "formMethod": "", "formSearch": true});
+        assert!(!click_is_consequential(&spa_search));
         let risky_link = json!({"role": "link", "name": "Delete account", "href": "/delete"});
         assert!(click_is_consequential(&risky_link));
         let method_link =
@@ -1983,6 +2139,49 @@ mod tests {
         assert!(enter_is_consequential(&login));
         let filter = json!({"editable": true, "multiline": false, "inForm": false, "name": "필터"});
         assert!(!enter_is_consequential(&filter));
+        let spa = json!({"editable": true, "multiline": false, "inForm": true, "formMethod": "", "name": "이메일"});
+        assert!(enter_is_consequential(&spa));
+        assert!(!is_search_field(&spa));
+        let spa_search = json!({"editable": true, "multiline": false, "inForm": true, "formMethod": "", "searchy": true, "name": "검색"});
+        assert!(!enter_is_consequential(&spa_search));
+        assert!(is_search_field(&spa_search));
+        let get = json!({"editable": true, "multiline": false, "inForm": true, "formMethod": "get", "name": "도시"});
+        assert!(!enter_is_consequential(&get));
+        assert!(is_search_field(&get));
+    }
+
+    #[test]
+    fn classifies_form_input() {
+        let text = json!({"editable": true, "tag": "INPUT", "type": "text", "name": "이름"});
+        assert_eq!(form_input_risk(Some(&text)), (false, false));
+        let select =
+            json!({"editable": false, "tag": "SELECT", "role": "combobox", "name": "정렬"});
+        assert_eq!(form_input_risk(Some(&select)), (false, true));
+        let agree =
+            json!({"editable": false, "tag": "INPUT", "type": "checkbox", "name": "약관에 동의"});
+        assert_eq!(form_input_risk(Some(&agree)), (true, true));
+        let radio =
+            json!({"editable": false, "tag": "INPUT", "type": "radio", "name": "빠른 배송"});
+        assert_eq!(form_input_risk(Some(&radio)), (false, true));
+        let range = json!({"editable": true, "tag": "INPUT", "type": "range", "name": "가격"});
+        assert_eq!(form_input_risk(Some(&range)), (false, true));
+        assert_eq!(form_input_risk(None), (false, true));
+    }
+
+    #[test]
+    fn resolves_link_hosts() {
+        let l = |href: &str| json!({"role": "link", "href": href});
+        assert_eq!(link_host("https://a.com/x", &l("/y")), "a.com");
+        assert_eq!(
+            link_host("https://a.com/x", &l("https://evil.io/")),
+            "evil.io"
+        );
+        assert_eq!(
+            link_host("https://a.com/x", &l("//cdn.b.com/z")),
+            "cdn.b.com"
+        );
+        assert_eq!(link_host("https://a.com/x", &l("#top")), "");
+        assert_eq!(link_host("https://a.com/x", &json!({"role": "button"})), "");
     }
 
     #[test]
@@ -2013,6 +2212,19 @@ mod tests {
             k("Enter", 1, &json!({"opaque": true, "editable": false})),
             (true, true)
         );
+        // Outside a text field, keys other than navigation are shortcuts.
+        let body = Value::Null;
+        assert_eq!(k("Delete", 1, &body), (true, true));
+        assert_eq!(k("e", 1, &next), (true, true));
+        assert_eq!(k("shift+3", 1, &body), (true, true));
+        assert_eq!(k("PageDown Home Escape", 1, &body), (false, false));
+        assert_eq!(k("End Enter", 1, &next), (true, true));
+        assert_eq!(k("Escape Space", 1, &check), (true, true));
+        // In a text field, typing is fine until Tab leaves it.
+        assert_eq!(k("h e l l o", 1, &filter), (false, false));
+        assert_eq!(k("ctrl+a Backspace", 1, &filter), (false, false));
+        assert_eq!(k("Tab h u n t e r 2", 1, &filter), (true, true));
+        assert_eq!(k("PageDown Enter", 1, &search), (true, true));
     }
 
     #[test]
