@@ -138,7 +138,7 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> (Option<T>, Option<
     }
 }
 
-/// Copy `path` to `<name>.bak`, or `<name>.<secs>.bak` when that exists.
+/// Copy `path` to `<name>.bak`, or `<name>.<secs>[-n].bak` when that exists.
 fn backup(path: &Path) -> std::io::Result<PathBuf> {
     let name = path
         .file_name()
@@ -151,8 +151,10 @@ fn backup(path: &Path) -> std::io::Result<PathBuf> {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         target = path.with_file_name(format!("{name}.{secs}.bak"));
-        if target.exists() {
-            return Ok(target);
+        let mut n = 1;
+        while target.exists() {
+            n += 1;
+            target = path.with_file_name(format!("{name}.{secs}-{n}.bak"));
         }
     }
     std::fs::copy(path, &target)?;
@@ -261,6 +263,7 @@ mod tests {
             "{ broken"
         );
         let _ = Settings::load_checked(&path);
+        let _ = Settings::load_checked(&path);
         s.save(&path).unwrap();
         let backups = std::fs::read_dir(&dir)
             .unwrap()
@@ -274,7 +277,7 @@ mod tests {
             .count();
         let (again, problem) = Settings::load_checked(&path);
         std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(backups, 2);
+        assert_eq!(backups, 3);
         assert!(problem.is_none());
         assert_eq!(again.hotkey, s.hotkey);
     }

@@ -5,7 +5,7 @@ edwin:
   title: GitHub 저장소 만들기
   kind: guide
   match:
-    - "저장소|레포|리포([^트]|$)|(^|[^a-z])repos?([^a-z]|$)|(^|[^a-z])repositor"
+    - "저장소|레포([^트]|$)|리포([^트]|$)|(^|[^a-z])repos?([^a-z]|$)|(^|[^a-z])repositor"
     - "만들|만드|생성|새로|(^|[^a-z])create|(^|[^a-z])new([^a-z]|$)"
   examples:
     - GitHub에 저장소 만드는 법 알려줘

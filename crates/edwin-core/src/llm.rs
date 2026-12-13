@@ -20,7 +20,7 @@ pub struct LlmConfig {
     /// Header carrying the key: "Authorization" sends "Bearer <key>", any
     /// other name (e.g. "api-key") sends the key as is.
     pub key_header: String,
-    /// Extra headers; values may contain ${ENV_VAR}.
+    /// Extra headers, sent as they are (see [`resolve_headers`]).
     pub headers: Vec<(String, String)>,
     /// The model accepts images (screenshots in web tasks).
     pub vision: bool,
@@ -67,7 +67,7 @@ impl LlmConfig {
             req = req.header(header, value);
         }
         for (name, value) in &self.headers {
-            req = req.header(name.as_str(), expand_env(value));
+            req = req.header(name.as_str(), value.as_str());
         }
         req
     }
@@ -89,18 +89,23 @@ pub(crate) fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// A key may go to `url`: https, or http to this machine.
+/// A key may go to `url`: https, or http to this machine or the local
+/// network (private and link-local addresses, `.local` and single-label names).
 pub(crate) fn may_carry_key(url: &reqwest::Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
+    use std::net::IpAddr;
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
     match url.scheme() {
         "https" => true,
-        "http" => {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        }
+        "http" => match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            Ok(IpAddr::V6(ip)) => {
+                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+            }
+            Err(_) => {
+                let name = host.trim_end_matches('.').to_ascii_lowercase();
+                !name.is_empty() && (!name.contains('.') || name.ends_with(".local"))
+            }
+        },
         _ => false,
     }
 }
@@ -115,6 +120,17 @@ pub fn expand_env(value: &str) -> String {
             std::env::var(&c[1]).unwrap_or_default()
         })
         .into_owned()
+}
+
+/// Header values ready to send: `${NAME}` expanded when `trusted` (the
+/// request goes where the API key may go), else headers that refer to an
+/// environment variable are left out.
+pub fn resolve_headers(headers: &[(String, String)], trusted: bool) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(_, v)| trusted || !ENV_REF.is_match(v))
+        .map(|(n, v)| (n.clone(), expand_env(v)))
+        .collect()
 }
 
 /// "Name: value" lines → header pairs. Blank lines and "#" comments are skipped.
@@ -490,14 +506,23 @@ mod tests {
     }
 
     #[test]
-    fn keys_only_over_https_or_loopback() {
+    fn keys_only_over_https_or_local_network() {
         let ok = |u: &str| may_carry_key(&reqwest::Url::parse(u).unwrap());
         assert!(ok("https://gw.example/v1"));
         assert!(ok("http://localhost:11434/v1"));
         assert!(ok("http://127.0.0.1:1234/v1"));
         assert!(ok("http://[::1]:8000/v1"));
-        assert!(!ok("http://10.0.0.5/v1"));
+        assert!(ok("http://10.0.0.5/v1"));
+        assert!(ok("http://172.16.3.4:8000/v1"));
+        assert!(ok("http://169.254.1.1/v1"));
+        assert!(ok("http://[fd00::1]/v1"));
+        assert!(ok("http://gpu-srv:11434/v1"));
+        assert!(ok("http://printer.local/v1"));
+        assert!(!ok("http://8.8.8.8/v1"));
+        assert!(!ok("http://172.32.0.1/v1"));
+        assert!(!ok("http://llm.example.com/v1"));
         assert!(!ok("http://localhost.evil.io/v1"));
+        assert!(!ok("ftp://gpu-srv/v1"));
     }
 
     #[tokio::test]
