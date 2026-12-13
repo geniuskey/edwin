@@ -406,6 +406,9 @@ pub struct Browser {
 #[derive(Debug, Clone)]
 pub struct Preview {
     pub consequential: bool,
+    /// Presses Enter or Space outside a search field, or drags: read-only
+    /// skills refuse it even when it looks harmless.
+    pub activates: bool,
     /// Korean description: "버튼 ‘보내기’ 클릭".
     pub what: String,
     pub url: String,
@@ -521,7 +524,7 @@ impl Browser {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("브라우저를 실행할 수 없습니다: {}", executable.display()))?;
         let mut ws = None;
@@ -532,9 +535,19 @@ impl Browser {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let ws = ws.ok_or_else(|| anyhow!("브라우저가 디버깅 포트를 열지 않았습니다. 같은 프로필의 브라우저 창을 모두 닫고 다시 시도하세요."))?;
-        let cdp = Cdp::connect(&ws).await?;
-        Ok(Self::new(Some(child), cdp, executable))
+        let cdp = match ws {
+            Some(ws) => Cdp::connect(&ws).await,
+            None => Err(anyhow!(
+                "브라우저가 디버깅 포트를 열지 않았습니다. 같은 프로필의 브라우저 창을 모두 닫고 다시 시도하세요."
+            )),
+        };
+        match cdp {
+            Ok(cdp) => Ok(Self::new(Some(child), cdp, executable)),
+            Err(e) => {
+                let _ = child.start_kill();
+                Err(e)
+            }
+        }
     }
 
     fn new(child: Option<Child>, cdp: Cdp, executable: &Path) -> Self {
@@ -693,6 +706,11 @@ impl Browser {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            // For Page.javascriptDialogOpening (see Cdp).
+            let _ = self
+                .cdp
+                .call("Page.enable", json!({}), Some(&session_id))
+                .await;
             let tab_id = format!("tab-{}", self.next_tab);
             self.next_tab += 1;
             if !first_sync {
@@ -930,7 +948,13 @@ impl Browser {
     }
 
     /// Resolve a target to CSS-pixel coordinates (scrolling a ref into view).
-    async fn point(&mut self, tab_id: Option<&str>, target: &Target) -> Result<(f64, f64), String> {
+    /// `exact`: fail when something else (an overlay) covers the ref there.
+    async fn point(
+        &mut self,
+        tab_id: Option<&str>,
+        target: &Target,
+        exact: bool,
+    ) -> Result<(f64, f64), String> {
         match target {
             Target::Coordinate { x, y } => {
                 let (_, _, _, scale) = self
@@ -946,6 +970,11 @@ impl Browser {
                     .map_err(|e| format!("Error: {e}"))?;
                 if v.get("error").is_some() {
                     return Err(stale(r));
+                }
+                if exact && v["hit"] != json!(true) {
+                    return Err(format!(
+                        "Error: {r} is covered by another element (an overlay or dialog?) and was not clicked. Re-read the page or take a screenshot."
+                    ));
                 }
                 Ok((
                     v["x"].as_f64().unwrap_or(0.0),
@@ -1071,27 +1100,14 @@ impl Browser {
             .unwrap_or_default();
         let mut p = Preview {
             consequential: false,
+            activates: false,
             what: describe_call(name, input),
             url,
             host,
         };
         match name {
             "left_click" | "double_click" | "triple_click" => {
-                let desc = match parse_target(&input["target"]).ok_or(()) {
-                    Ok(Target::Ref { r }) => self
-                        .js(tab_id, &format!("__edwin.describeRef({})", json!(r)))
-                        .await
-                        .ok(),
-                    Ok(Target::Coordinate { x, y }) => match self.metrics(tab_id).await {
-                        Ok((.., s)) => self
-                            .js(tab_id, &format!("__edwin.describeAt({}, {})", x / s, y / s))
-                            .await
-                            .ok(),
-                        Err(_) => None,
-                    },
-                    Err(_) => None,
-                };
-                if let Some(d) = desc.filter(|d| !d.is_null()) {
+                if let Some(d) = self.describe_target(tab_id, &input["target"]).await {
                     p.what = format!(
                         "{} ‘{}’ 클릭",
                         role_ko(d["role"].as_str().unwrap_or("")),
@@ -1100,23 +1116,59 @@ impl Browser {
                     p.consequential = click_is_consequential(&d);
                 }
             }
+            "left_click_drag" => {
+                let from = self.describe_target(tab_id, &input["from"]).await;
+                let to = self.describe_target(tab_id, &input["target"]).await;
+                p.activates = true;
+                p.consequential = match (from, to) {
+                    (Some(a), Some(b)) => {
+                        click_is_consequential(&a)
+                            || click_is_consequential(&b)
+                            || drag_is_click(&input["from"], &input["target"])
+                    }
+                    _ => true,
+                };
+            }
             "key" => {
                 if let Ok(seq) = keys::parse_sequence(input["text"].as_str().unwrap_or_default())
-                    && keys::presses_enter(&seq)
-                    && let Ok(d) = self.js(tab_id, "__edwin.describeFocused()").await
-                    && !d.is_null()
+                    && seq
+                        .iter()
+                        .any(|c| keys::activates(c) || keys::access_key(c))
                 {
-                    p.what = format!(
-                        "‘{}’에서 {} 키",
-                        d["name"].as_str().unwrap_or("입력란"),
-                        input["text"].as_str().unwrap_or("Enter")
-                    );
-                    p.consequential = enter_is_consequential(&d);
+                    let d = self
+                        .js(tab_id, "__edwin.describeFocused()")
+                        .await
+                        .unwrap_or(Value::Null);
+                    let repeat = input.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+                    (p.consequential, p.activates) = key_risk(&seq, repeat, &d);
+                    if !d.is_null() {
+                        p.what = format!(
+                            "‘{}’에서 {} 키",
+                            d["name"].as_str().unwrap_or("입력란"),
+                            input["text"].as_str().unwrap_or("Enter")
+                        );
+                    }
                 }
             }
             _ => {}
         }
         p
+    }
+
+    async fn describe_target(&mut self, tab_id: Option<&str>, target: &Value) -> Option<Value> {
+        let d = match parse_target(target)? {
+            Target::Ref { r } => self
+                .js(tab_id, &format!("__edwin.describeRef({})", json!(r)))
+                .await
+                .ok(),
+            Target::Coordinate { x, y } => {
+                let (.., s) = self.metrics(tab_id).await.ok()?;
+                self.js(tab_id, &format!("__edwin.describeAt({}, {})", x / s, y / s))
+                    .await
+                    .ok()
+            }
+        };
+        d.filter(|d| !d.is_null())
     }
 
     // -----------------------------------------------------------------------
@@ -1139,7 +1191,12 @@ impl Browser {
             return Output::error(format!("Error: No tab with tab_id {t}. Use list_tabs."));
         }
         let result = self.run(name, input, tab_id.as_deref()).await;
-        match result {
+        let dialogs = if matches!(result, Ok(Step::Tabs(_))) {
+            vec![]
+        } else {
+            self.cdp.take_dialogs()
+        };
+        let mut out = match result {
             Err(e) => {
                 let msg = e.to_string();
                 Output::error(if msg.starts_with("Error:") {
@@ -1191,7 +1248,17 @@ impl Browser {
                     is_error: false,
                 }
             }
+        };
+        for d in dialogs {
+            let (kind, text) = d.split_once(": ").unwrap_or(("dialog", &d));
+            let how = if kind == "alert" {
+                "accepted"
+            } else {
+                "dismissed (cancel)"
+            };
+            out.content.push(json!({"type": "text", "text": format!("The page opened a JavaScript {kind} dialog, which was {how}: {text:?}")}));
         }
+        out
     }
 
     async fn run(&mut self, name: &str, input: &Value, tab_id: Option<&str>) -> Result<Step> {
@@ -1239,7 +1306,7 @@ impl Browser {
             }
             "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
                 let t = target()?;
-                let (x, y) = self.point(tab_id, &t).await.map_err(|e| anyhow!(e))?;
+                let (x, y) = self.point(tab_id, &t, true).await.map_err(|e| anyhow!(e))?;
                 let mods = match input.get("modifiers").and_then(Value::as_str) {
                     Some(m) => keys::parse_modifiers(m).map_err(|e| anyhow!("Error: {e}"))?,
                     None => 0,
@@ -1268,31 +1335,28 @@ impl Browser {
                     ),
                 })
             }
-            "hover" | "mouse_move" | "left_mouse_down" | "left_mouse_up" => {
+            "hover" | "mouse_move" => {
                 let t = target()?;
-                let (x, y) = self.point(tab_id, &t).await.map_err(|e| anyhow!(e))?;
-                match name {
-                    "left_mouse_down" => {
-                        self.mouse(tab_id, "mousePressed", (x, y), "left", 1, 0)
-                            .await?
-                    }
-                    "left_mouse_up" => {
-                        self.mouse(tab_id, "mouseReleased", (x, y), "left", 1, 0)
-                            .await?
-                    }
-                    _ => {
-                        self.mouse(tab_id, "mouseMoved", (x, y), "none", 0, 0)
-                            .await?
-                    }
-                }
+                let (x, y) = self
+                    .point(tab_id, &t, false)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                self.mouse(tab_id, "mouseMoved", (x, y), "none", 0, 0)
+                    .await?;
                 done(format!("{} done.", name))
             }
             "left_click_drag" => {
                 let from = parse_target(&input["from"])
                     .ok_or_else(|| anyhow!("Error: from must be a coordinate target."))?;
                 let to = target()?;
-                let (x0, y0) = self.point(tab_id, &from).await.map_err(|e| anyhow!(e))?;
-                let (x1, y1) = self.point(tab_id, &to).await.map_err(|e| anyhow!(e))?;
+                let (x0, y0) = self
+                    .point(tab_id, &from, true)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                let (x1, y1) = self
+                    .point(tab_id, &to, true)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
                 self.mouse(tab_id, "mouseMoved", (x0, y0), "none", 0, 0)
                     .await?;
                 self.mouse(tab_id, "mousePressed", (x0, y0), "left", 1, 0)
@@ -1311,7 +1375,10 @@ impl Browser {
             "scroll" => {
                 // Without a target, scroll the middle of the viewport.
                 let (x, y) = match parse_target(&input["target"]) {
-                    Some(t) => self.point(tab_id, &t).await.map_err(|e| anyhow!(e))?,
+                    Some(t) => self
+                        .point(tab_id, &t, false)
+                        .await
+                        .map_err(|e| anyhow!(e))?,
                     None => {
                         let (w, h, ..) = self.metrics(tab_id).await?;
                         (w / 2.0, h / 2.0)
@@ -1380,6 +1447,13 @@ impl Browser {
             "key" => {
                 let text = s("text");
                 let seq = keys::parse_sequence(&text).map_err(|e| anyhow!("Error: {e}"))?;
+                if keys::enters_text(&seq)
+                    && self.js(tab_id, "__edwin.focusedIsPassword()").await? == json!(true)
+                {
+                    bail!(
+                        "Error: Typing into password fields is not allowed. Ask the user to log in themselves with ask_user."
+                    );
+                }
                 let repeat = input
                     .get("repeat")
                     .and_then(Value::as_u64)
@@ -1408,28 +1482,6 @@ impl Browser {
                         String::new()
                     }
                 ))
-            }
-            "hold_key" => {
-                let seq = keys::parse_sequence(&s("text")).map_err(|e| anyhow!("Error: {e}"))?;
-                let secs = input
-                    .get("duration")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.0)
-                    .clamp(0.0, 30.0);
-                let sess = self.session(tab_id).await?;
-                let evs: Vec<_> = seq.iter().map(keys::events).collect();
-                for (down, _) in &evs {
-                    self.cdp
-                        .call("Input.dispatchKeyEvent", down.clone(), Some(&sess))
-                        .await?;
-                }
-                tokio::time::sleep(Duration::from_secs_f64(secs)).await;
-                for (_, up) in evs.iter().rev() {
-                    self.cdp
-                        .call("Input.dispatchKeyEvent", up.clone(), Some(&sess))
-                        .await?;
-                }
-                done(format!("Held {} for {secs} seconds.", s("text")))
             }
             "wait" => {
                 let secs = input
@@ -1669,12 +1721,14 @@ fn click_is_consequential(d: &Value) -> bool {
     let name = d["name"].as_str().unwrap_or_default();
     let role = d["role"].as_str().unwrap_or_default();
     let href = d["href"].as_str().unwrap_or_default();
+    let method = d["dataMethod"].as_str().unwrap_or_default();
+    // Inside a cross-origin frame: the target is unknown.
+    if d["opaque"] == json!(true) || RISKY.is_match(name) || !matches!(method, "" | "get") {
+        return true;
+    }
     // Plain links only navigate.
     if role == "link" && !href.is_empty() && !href.starts_with("javascript:") && href != "#" {
         return false;
-    }
-    if RISKY.is_match(name) {
-        return true;
     }
     if d["isSubmit"] == json!(true) && d["formMethod"] == "post" && d["formSearch"] != json!(true) {
         return true;
@@ -1702,6 +1756,52 @@ fn enter_is_consequential(d: &Value) -> bool {
     Regex::new(r"(?i)(메시지|댓글|답장|답글|채팅|message|comment|reply|chat)")
         .unwrap()
         .is_match(name)
+}
+
+/// A text field whose Enter only searches or filters (a GET form).
+fn is_search_field(d: &Value) -> bool {
+    d["editable"] == json!(true)
+        && d["multiline"] != json!(true)
+        && (d["searchy"] == json!(true)
+            || d["formSearch"] == json!(true)
+            || (d["inForm"] == json!(true) && d["formMethod"] == "get"))
+}
+
+/// A `key` call on the focused element `d` (null: none): whether it is
+/// consequential, and whether it activates anything but a search field.
+/// Keys that move focus before Enter or Space make the element that receives
+/// it unknown here.
+fn key_risk(seq: &[keys::Chord], repeat: u64, d: &Value) -> (bool, bool) {
+    let n = seq.len() * repeat.clamp(1, 100) as usize;
+    let all: Vec<&keys::Chord> = seq.iter().cycle().take(n).collect();
+    if all.iter().any(|c| keys::access_key(c)) {
+        return (true, true);
+    }
+    let Some(last) = all.iter().rposition(|c| keys::activates(c)) else {
+        return (false, false);
+    };
+    if all[..last].iter().any(|c| keys::moves_focus(c)) {
+        return (true, true);
+    }
+    let enter = all.iter().any(|c| c.key.key == "Enter");
+    let space = all.iter().any(|c| c.key.key == " ");
+    let editable = d["editable"] == json!(true);
+    let consequential = !d.is_null()
+        && ((enter && enter_is_consequential(d))
+            || (space && !editable && click_is_consequential(d)));
+    let activates = (enter && !is_search_field(d)) || (space && !editable);
+    (consequential, activates)
+}
+
+/// Drag endpoints this close press and release on one spot: a click.
+fn drag_is_click(from: &Value, to: &Value) -> bool {
+    match (parse_target(from), parse_target(to)) {
+        (Some(Target::Coordinate { x: x0, y: y0 }), Some(Target::Coordinate { x: x1, y: y1 })) => {
+            (x1 - x0).hypot(y1 - y0) < 5.0
+        }
+        (Some(Target::Ref { r: a }), Some(Target::Ref { r: b })) => a == b,
+        _ => true,
+    }
 }
 
 fn role_ko(role: &str) -> &'static str {
@@ -1747,12 +1847,10 @@ pub fn describe_call(name: &str, input: &Value) -> String {
         "middle_click" => format!("가운데 클릭: {}", target_ko(&input["target"])),
         "hover" | "mouse_move" => "마우스 이동".into(),
         "left_click_drag" => "끌어서 놓기".into(),
-        "left_mouse_down" | "left_mouse_up" => "마우스 버튼".into(),
         "scroll" => format!("스크롤 {}", s("scroll_direction")),
         "scroll_to" => format!("스크롤: {}", target_ko(&input["target"])),
         "type" => format!("입력: “{}”", s("text").chars().take(40).collect::<String>()),
         "key" => format!("키: {}", s("text")),
-        "hold_key" => format!("키 누르고 있기: {}", s("text")),
         "wait" => "기다리기".into(),
         "read_page" => "페이지 구조 읽기".into(),
         "find" => format!("찾기: {}", s("query")),
@@ -1852,8 +1950,15 @@ mod tests {
     fn classifies_clicks() {
         let send = json!({"role": "button", "name": "보내기", "isSubmit": false});
         assert!(click_is_consequential(&send));
-        let link = json!({"role": "link", "name": "삭제된 글 보기", "href": "/trash"});
+        let link = json!({"role": "link", "name": "다음 글 보기", "href": "/next"});
         assert!(!click_is_consequential(&link));
+        let risky_link = json!({"role": "link", "name": "Delete account", "href": "/delete"});
+        assert!(click_is_consequential(&risky_link));
+        let method_link =
+            json!({"role": "link", "name": "로그아웃", "href": "/logout", "dataMethod": "delete"});
+        assert!(click_is_consequential(&method_link));
+        let frame = json!({"role": "generic", "name": "", "opaque": true});
+        assert!(click_is_consequential(&frame));
         let search =
             json!({"role": "button", "name": "검색", "isSubmit": true, "formMethod": "get"});
         assert!(!click_is_consequential(&search));
@@ -1878,6 +1983,46 @@ mod tests {
         assert!(enter_is_consequential(&login));
         let filter = json!({"editable": true, "multiline": false, "inForm": false, "name": "필터"});
         assert!(!enter_is_consequential(&filter));
+    }
+
+    #[test]
+    fn classifies_keys() {
+        let k = |s: &str, repeat: u64, d: &Value| {
+            key_risk(&keys::parse_sequence(s).unwrap(), repeat, d)
+        };
+        let send = json!({"role": "button", "name": "보내기", "editable": false});
+        let check = json!({"role": "checkbox", "name": "약관에 동의", "editable": false});
+        let search =
+            json!({"editable": true, "multiline": false, "searchy": true, "role": "searchbox"});
+        let filter = json!({"editable": true, "multiline": false, "inForm": false, "name": "필터"});
+        let next = json!({"role": "button", "name": "다음", "editable": false});
+        assert_eq!(k("Space", 1, &send), (true, true));
+        assert_eq!(k("Space", 1, &check), (true, true));
+        assert_eq!(k("Space", 1, &search), (false, false));
+        assert_eq!(k("Enter", 1, &search), (false, false));
+        assert_eq!(k("Enter", 1, &filter), (false, true));
+        assert_eq!(k("Enter", 1, &next), (false, true));
+        assert_eq!(k("Tab Enter", 1, &search), (true, true));
+        assert_eq!(k("shift+Tab Space", 1, &search), (true, true));
+        assert_eq!(k("Down Enter", 1, &search), (true, true));
+        assert_eq!(k("Enter Tab", 2, &search), (true, true));
+        assert_eq!(k("Enter Tab", 1, &search), (false, false));
+        assert_eq!(k("alt+s", 1, &Value::Null), (true, true));
+        assert_eq!(k("Tab Tab", 1, &Value::Null), (false, false));
+        assert_eq!(
+            k("Enter", 1, &json!({"opaque": true, "editable": false})),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn drag_close_is_click() {
+        let c = |x: f64, y: f64| json!({"x": x, "y": y});
+        assert!(drag_is_click(&c(10.0, 10.0), &c(12.0, 11.0)));
+        assert!(!drag_is_click(&c(10.0, 10.0), &c(80.0, 10.0)));
+        assert!(drag_is_click(&json!("ref_1"), &json!("ref_1")));
+        assert!(!drag_is_click(&json!("ref_1"), &json!("ref_2")));
+        assert!(drag_is_click(&json!("ref_1"), &c(1.0, 1.0)));
     }
 
     #[test]
