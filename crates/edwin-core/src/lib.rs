@@ -7,6 +7,7 @@ pub mod browser;
 mod browser_job;
 pub mod context;
 mod desktop_guide_job;
+pub mod edition;
 pub mod github;
 pub mod guide;
 mod guide_job;

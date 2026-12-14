@@ -1,0 +1,8 @@
+# yaml-language-server: $schema=../../schemas/edition.schema.json
+id: qa
+name: Edwin 품질검증팀
+version: 1.0.0
+extends: [company]
+branding:
+  organization: 품질검증팀
+skills: [defect-report]

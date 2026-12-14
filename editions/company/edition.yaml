@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=../../schemas/edition.schema.json
+id: company
+name: Edwin 예시 회사
+version: 1.0.0
+features:
+  github: false
+  repos: false
+  setup: false
+  guide: true
+  browser: false
+  recorder: false
+  webTask: false
+policy:
+  allowPersonalSkills: false
+  allowExternalLlm: false
+  allowCustomEndpoint: false
+  allowScreenshots: false
+  allowedSites: []
+branding:
+  support: 업무자동화 담당자
+skills: [meeting-notes]

@@ -957,6 +957,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "edwin-builder"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "edwin-core",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+]
+
+[[package]]
 name = "edwin-core"
 version = "0.1.0"
 dependencies = [
@@ -981,6 +994,18 @@ dependencies = [
  "uuid",
  "windows",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "edwin-studio"
+version = "0.1.0"
+dependencies = [
+ "edwin-builder",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-opener",
 ]
 
 [[package]]

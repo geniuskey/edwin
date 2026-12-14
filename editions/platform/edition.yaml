@@ -1,0 +1,8 @@
+# yaml-language-server: $schema=../../schemas/edition.schema.json
+id: platform
+name: Edwin 플랫폼개발팀
+version: 1.0.0
+extends: [company]
+branding:
+  organization: 플랫폼개발팀
+skills: [release-review]

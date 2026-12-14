@@ -201,23 +201,21 @@ pub trait SecretStore: Send + Sync {
 }
 
 /// Windows Credential Manager / macOS Keychain / Secret Service.
-pub struct KeyringStore;
-
-const SERVICE: &str = "com.euiyun.edwin";
+pub struct KeyringStore(pub String);
 
 impl SecretStore for KeyringStore {
     fn get(&self, s: Secret) -> Option<String> {
-        keyring::Entry::new(SERVICE, s.account())
+        keyring::Entry::new(&self.0, s.account())
             .ok()?
             .get_password()
             .ok()
     }
     fn set(&self, s: Secret, value: &str) -> anyhow::Result<()> {
-        keyring::Entry::new(SERVICE, s.account())?.set_password(value)?;
+        keyring::Entry::new(&self.0, s.account())?.set_password(value)?;
         Ok(())
     }
     fn delete(&self, s: Secret) -> anyhow::Result<()> {
-        match keyring::Entry::new(SERVICE, s.account())?.delete_credential() {
+        match keyring::Entry::new(&self.0, s.account())?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.into()),
         }

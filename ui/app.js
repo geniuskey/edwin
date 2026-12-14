@@ -254,8 +254,8 @@ function promptCard(job) {
       <div class="card attention">
         <h4>${esc(p.message)}</h4>
         <div class="grid2">
-          <input type="text" id="llm-url-${job.id}" placeholder="API 주소 (기본: https://api.openai.com/v1)" />
-          <input type="text" id="llm-model-${job.id}" placeholder="모델 (예: 게이트웨이의 모델 이름)" />
+          <input type="text" ${lockedLLM() ? "hidden" : ""} id="llm-url-${job.id}" placeholder="API 주소 (기본: https://api.openai.com/v1)" />
+          <input type="text" ${lockedLLM() ? "hidden" : ""} id="llm-model-${job.id}" placeholder="모델 (예: 게이트웨이의 모델 이름)" />
           <input type="password" id="llm-key-${job.id}" data-enter="save-llm" placeholder="API 키 (필요 없으면 비워 두기)" />
           <button class="btn primary" data-action="save-llm">저장하고 계속</button>
         </div>
@@ -595,7 +595,9 @@ function toastOk(msg) {
 // a built-in task scopes the box to it (state.skill): the request then goes
 // straight to it.
 
-const PLACEHOLDER = "할 일을 맡기거나 스킬·저장소를 찾으세요";
+let PLACEHOLDER = "할 일을 맡기거나 스킬·저장소를 찾으세요";
+const enabled = (key) => !state.edition || !!state.edition.features[key];
+const lockedLLM = () => !!state.edition && (!state.edition.policy.allowExternalLlm || !state.edition.policy.allowCustomEndpoint);
 const SCOPES = { "/": "skills", "@": "repos", ">": "commands" };
 const NO_MATCH = { skills: "맞는 스킬이 없습니다.", repos: "맞는 저장소가 없습니다.", commands: "맞는 명령이 없습니다." };
 const SKILL_SOURCE = { builtIn: "", team: "팀", user: "개인" };
@@ -610,9 +612,9 @@ const REPO_ACTIONS = [
 ];
 const COMMANDS = [
   { title: "설정 열기", sub: "단축키, LLM API, GitHub 계정, 브라우저, 스킬 폴더", words: "settings 단축키 llm api 키 토큰 github 계정 모델", run: () => showSettings() },
-  { title: "가이드 녹화기", sub: "웹에서 직접 시범을 보이고 단계별 가이드로 저장합니다", words: "record recorder 튜토리얼 만들기 녹화", run: () => showRecorder() },
-  { title: "Edwin 브라우저 열기", sub: "웹 작업에 쓰는 브라우저 창을 열어 사이트에 미리 로그인합니다", words: "browser 로그인 login 웹", run: () => openBrowser() },
-  { title: "스킬 폴더 열기", sub: "SKILL.md가 든 폴더를 넣으면 스킬이 추가됩니다", words: "skill folder 추가 개인", run: () => state.skillsDir && call("open_path", { path: state.skillsDir }) },
+  { feature: "recorder", title: "가이드 녹화기", sub: "웹에서 직접 시범을 보이고 단계별 가이드로 저장합니다", words: "record recorder 튜토리얼 만들기 녹화", run: () => showRecorder() },
+  { feature: "browser", title: "Edwin 브라우저 열기", sub: "웹 작업에 쓰는 브라우저 창을 열어 사이트에 미리 로그인합니다", words: "browser 로그인 login 웹", run: () => openBrowser() },
+  { personal: true, title: "스킬 폴더 열기", sub: "SKILL.md가 든 폴더를 넣으면 스킬이 추가됩니다", words: "skill folder 추가 개인", run: () => state.skillsDir && call("open_path", { path: state.skillsDir }) },
   { title: "끝난 작업 지우기", sub: "완료·실패·취소된 작업을 목록에서 지웁니다", words: "clear 정리 삭제", run: () => call("clear_finished") },
   { title: "Edwin 종료", sub: "트레이에서도 내리고 완전히 끕니다", words: "quit exit 끝내기 닫기", run: () => invoke("quit") },
 ];
@@ -637,6 +639,7 @@ function matchCommands(query) {
   const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
   const q = tokens.join(" ");
   return COMMANDS.map((c) => {
+    if ((c.feature && !enabled(c.feature)) || (c.personal && state.edition && !state.edition.policy.allowPersonalSkills)) return null;
     const title = c.title.toLowerCase();
     if (!tokens.every((t) => `${title} ${c.words}`.includes(t))) return null;
     return { type: "command", ...c, score: !q ? 0 : title.startsWith(q) ? 800 : title.includes(q) ? 600 : 400 };
@@ -741,7 +744,7 @@ function syncView() {
   resultsEl.hidden = view !== "results";
   jobsEl.hidden = view !== "jobs";
   input.disabled = $("#toggle-settings").disabled = view === "recorder";
-  const scopes = [["/", "스킬"], ["@", "저장소"], [">", "명령"]];
+  const scopes = [["/", "스킬"], ["@", "저장소"], [">", "명령"]].filter(([k]) => SCOPES[k]);
   const keys =
     view === "recorder" ? [["Esc", "녹화기 접기"]]
     : view === "settings"
@@ -875,7 +878,7 @@ function itemDetail(it) {
         <h3>${esc(it.name)}</h3>
         <p class="d-desc d-path">${esc(it.path)}</p>
         ${it.webUrl ? `<p class="hint d-path">${esc(it.webUrl)}</p>` : ""}
-        <div class="d-actions column">${REPO_ACTIONS.filter((a) => !a.web || it.webUrl)
+        <div class="d-actions column">${REPO_ACTIONS.filter((a) => (!a.web || it.webUrl) && (a.with !== "setup" || enabled("setup")))
           .map((a) => `<button class="r-act" data-do="${a.with}"><span>${a.label}</span>${kbd(a.key)}</button>`)
           .join("")}</div>`;
     case "history":
@@ -900,7 +903,7 @@ function renderDetail() {
     ? skillDetail(state.skill, "scoped")
     : it
       ? itemDetail(it)
-      : `<p class="hint">${kbd("/")} 스킬 · ${kbd("@")} 저장소 · ${kbd("&gt;")} 명령으로 범위를 좁힐 수 있습니다.</p>`;
+      : `<p class="hint">${kbd("/")} 스킬 · ${enabled("repos") ? kbd("@") + " 저장소 · " : ""}${kbd("&gt;")} 명령으로 범위를 좁힐 수 있습니다.</p>`;
   detailEl.scrollTop = 0;
 }
 
@@ -952,7 +955,7 @@ function resultKey(e) {
   else if (e.key === "Tab" && !e.shiftKey) how = "fill";
   else if (repo && e.ctrlKey && e.shiftKey && k === "c") how = "copy";
   else if (repo && e.ctrlKey && !e.shiftKey && k === "g") how = "web";
-  else if (repo && e.ctrlKey && !e.shiftKey && k === "b") how = "setup";
+  else if (repo && e.ctrlKey && !e.shiftKey && k === "b" && enabled("setup")) how = "setup";
   if (!how) return false;
   e.preventDefault();
   activate(how);
@@ -1022,6 +1025,7 @@ input.addEventListener("input", () => {
   search();
   // A sentence may be a web task: start the browser early.
   const scope = parseInput().scope;
+  if (!enabled("browser")) return;
   if ((scope !== "all" && scope !== "skill") || !/\S\s+\S/.test(input.value) || Date.now() - warmedAt < 60000) return;
   warmedAt = Date.now();
   invoke("warm_browser").catch(() => {});
@@ -1158,8 +1162,8 @@ async function showSettings() {
   renderKeyState(v);
   $("#version").textContent = `v${v.version}`;
   $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
-  refreshGitHub();
-  loadModels();
+  if (enabled("github")) refreshGitHub();
+  if (!lockedLLM()) loadModels();
 }
 
 function renderKeyState(v) {
@@ -1210,6 +1214,7 @@ function syncModelInput(focus = false) {
 
 let modelsRequest = 0;
 async function loadModels() {
+  if (lockedLLM()) return;
   const el = $("#llm-models-msg");
   const current = modelValue();
   const id = ++modelsRequest;
@@ -1421,11 +1426,38 @@ listen("launcher-shown", async () => {
   refreshSkills();
 });
 
+function configureEdition(edition) {
+  state.edition = edition;
+  if (!edition) return;
+  if (!enabled("repos")) delete SCOPES["@"];
+  PLACEHOLDER = edition.name + " · 할 일을 입력하거나 / 로 업무를 찾으세요";
+  COMMANDS[0].sub = edition.name + " · 단축키와 앱 설정";
+  COMMANDS[0].words = "settings 단축키 설정";
+  const sections = {
+    "scan-roots": enabled("repos"),
+    "skill-dirs": false,
+    "disabled-skills": false,
+    "gh-api": enabled("github"),
+    "browser-choice": enabled("browser"),
+    "llm-url": !!edition.llm || !lockedLLM(),
+  };
+  for (const [id, visible] of Object.entries(sections)) {
+    const field = $("#" + id).closest(".field");
+    field.hidden = !visible;
+    if (field.previousElementSibling?.matches("h3")) field.previousElementSibling.hidden = !visible;
+  }
+  $("#llm-url").readOnly = $("#llm-model").disabled = $("#llm-models-refresh").hidden = lockedLLM();
+  $("#llm-vision").disabled = !edition.policy.allowScreenshots;
+  $("#edition").hidden = false;
+  $("#edition").textContent = [edition.name, edition.branding.organization, edition.branding.support].filter(Boolean).join(" · ");
+}
+
 (async () => {
+  const v = await invoke("get_settings");
+  configureEdition(v.edition);
   input.placeholder = PLACEHOLDER;
   input.focus();
   await reload();
   refreshSkills();
-  const v = await invoke("get_settings");
   $("#footer-hotkey").textContent = v.activeHotkey ? `${v.activeHotkey} 열기` : "";
 })();

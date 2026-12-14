@@ -1,4 +1,6 @@
 /target
+/dist
 node_modules/
 /src-tauri/gen/schemas
+/crates/edwin-studio/gen/schemas
 .DS_Store

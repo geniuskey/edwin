@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/edwin-core", "src-tauri"]
+members = ["crates/edwin-core", "crates/edwin-builder", "crates/edwin-studio", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

@@ -112,6 +112,14 @@ impl JobManager {
         if request.is_empty() {
             return Err("요청을 입력하세요".into());
         }
+        if self
+            .inner
+            .ctx
+            .edition()
+            .is_some_and(|e| !e.allows_intent(&intent))
+        {
+            return Err("이 배포판에서 사용할 수 없는 기능입니다".into());
+        }
         Ok(self.spawn(request, Start::Task(intent)))
     }
 
@@ -613,7 +621,19 @@ async fn run(jc: &JobCtx, request: &str) -> JobResultT<String> {
 }
 
 async fn dispatch(jc: &JobCtx, request: &str, intent: Intent) -> JobResultT<String> {
+    if jc
+        .ctx()
+        .edition()
+        .is_some_and(|e| !e.allows_intent(&intent))
+    {
+        return Err(JobError::Failed(
+            "이 배포판에서 사용할 수 없는 기능입니다".into(),
+        ));
+    }
     match intent {
+        Intent::Unsupported if jc.ctx().edition().is_some() => Err(JobError::Failed(
+            "이 배포판에서 지원하는 업무를 / 목록에서 확인하세요.".into(),
+        )),
         Intent::DevSetup { repo_hint } => crate::setup_job::run(jc, repo_hint).await,
         Intent::ActionsFailures { period } => crate::actions_job::run(jc, period).await,
         Intent::WebTask => crate::browser_job::run(jc, request, None).await,
@@ -679,6 +699,42 @@ mod tests {
             pick("GitHub Actions 워크플로 처음 만드는 방법 알려줘"),
             Some("github-actions")
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_tasks_are_rejected_in_both_dispatch_paths() {
+        let ctx = Context::new(
+            Settings::default(),
+            None,
+            Arc::new(MemoryStore::default()),
+            std::env::temp_dir(),
+        )
+        .with_bundle(crate::edition::Bundle {
+            edition: Default::default(),
+            skills: vec![],
+        })
+        .unwrap();
+        let jobs = JobManager::new(Arc::new(ctx), Arc::new(Sink::default()));
+        for name in [
+            intent::DEV_SETUP,
+            intent::ACTIONS_FAILURES,
+            intent::WEB_TASK,
+        ] {
+            assert!(jobs.submit_with("실행", name).is_err());
+        }
+        assert!(jobs.submit_guide("github-pages").is_err());
+        let id = jobs.submit("이번 주 실패한 Actions 뭐 있어?");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !jobs.get(&id).unwrap().status.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let job = jobs.get(&id).unwrap();
+        assert_eq!(job.status, JobStatus::Failed);
+        assert!(job.summary.unwrap().contains("배포판"));
+        assert!(job.applied_changes.is_empty());
     }
 
     #[tokio::test]

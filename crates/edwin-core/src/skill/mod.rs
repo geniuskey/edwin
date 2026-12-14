@@ -57,6 +57,10 @@ const BUILT_IN: &[(&str, &str, Option<&str>)] = &[
 ];
 
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9-]{0,63}$").unwrap());
+pub fn valid_host(host: &str) -> bool {
+    !host.starts_with("*.") && SITE.is_match(host)
+}
+
 static SITE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$").unwrap()
 });
@@ -137,6 +141,7 @@ pub struct Skill {
     pub dir: Option<PathBuf>,
     /// Files under `references/`, relative to `dir`, with `/` separators.
     pub references: Vec<String>,
+    pub(crate) packaged: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     /// For `kind: guide`.
     pub guide: Option<Guide>,
     /// `meta.keywords`, compiled.
@@ -207,6 +212,9 @@ impl Skill {
     /// Read one of the skill's reference files.
     pub fn read_reference(&self, path: &str) -> Result<String, String> {
         let path = path.trim().trim_start_matches("./").replace('\\', "/");
+        if let Some(text) = self.packaged.get(&path) {
+            return Ok(text.clone());
+        }
         let dir = self
             .dir
             .as_ref()
@@ -345,7 +353,7 @@ fn read_limited(path: &Path, limit: u64) -> Result<String, String> {
     Ok(text)
 }
 
-fn host_of(url: &str) -> Option<String> {
+pub(crate) fn host_of(url: &str) -> Option<String> {
     reqwest::Url::parse(url)
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https"))
@@ -370,7 +378,7 @@ fn split_front(text: &str) -> Result<(&str, &str), String> {
 }
 
 /// Parse a SKILL.md; the error carries the owner when it could be read.
-fn parse(
+pub(crate) fn parse(
     text: &str,
     guide_json: Option<&str>,
     source: Source,
@@ -398,6 +406,7 @@ fn parse(
         dir,
         references,
         guide,
+        packaged: Default::default(),
         matchers: vec![],
         warnings: vec![],
     };
@@ -441,7 +450,7 @@ fn list_files(dir: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn load_folder(dir: &Path, source: Source) -> Result<Skill, (String, Option<String>)> {
+pub fn load_folder(dir: &Path, source: Source) -> Result<Skill, (String, Option<String>)> {
     let files = list_files(dir).map_err(|e| (e, None))?;
     let text = read_limited(&dir.join("SKILL.md"), MAX_SKILL_MD).map_err(|e| (e, None))?;
     let guide_json = files
@@ -488,6 +497,7 @@ fn from_legacy_guide(path: &Path) -> Result<Skill, String> {
         dir: None,
         references: vec![],
         guide: Some(g),
+        packaged: Default::default(),
         matchers,
         warnings,
     })
@@ -549,9 +559,13 @@ fn load_dir(skills: &mut Vec<Skill>, errors: &mut Vec<String>, dir: &Path, sourc
 /// Built-in skills, then team folders, old guides and the personal folder.
 /// Skills that cannot be loaded are reported in the second list.
 pub fn catalog(dirs: &Dirs) -> (Vec<Skill>, Vec<String>) {
+    catalog_from(dirs, true)
+}
+
+pub(crate) fn catalog_from(dirs: &Dirs, builtins: bool) -> (Vec<Skill>, Vec<String>) {
     let mut skills = vec![];
     let mut errors = vec![];
-    for (name, md, guide_json) in BUILT_IN {
+    for (name, md, guide_json) in BUILT_IN.iter().filter(|_| builtins) {
         let s = parse(md, *guide_json, Source::BuiltIn, None, vec![], Some(name))
             .expect("built-in skill");
         add(&mut skills, &mut errors, s, name);

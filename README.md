@@ -86,6 +86,20 @@ Edwin이 할 수 있는 일을 처음부터 늘어놓지 않습니다. 빈 입�
   - 요청 해석: JSON 스키마 응답(`response_format`)으로 해석하고, 서버가 지원하지 않으면 일반 응답에서 JSON을 읽습니다. LLM이 없거나 실패하면 내장 규칙으로 해석하므로 개발환경 셋업과 Actions 조회는 LLM 없이도 동작합니다.
   - 웹 작업: 도구 호출을 지원하는 모델이 필요합니다. 설정이 없으면 작업 화면에서 바로 입력할 수 있습니다. 긴 작업에서 대화가 커지지 않도록 최근 스크린샷 2장만 남기고, 오래된 긴 도구 결과는 줄여서 보냅니다.
 
+## 조직별 설치 파일
+
+Windows에서 `pnpm builder`를 실행하면 **Edwin Builder**가 열립니다. 왼쪽에서 조직을 선택하고, 포함할 스킬과 보안 정책을 확인한 뒤 **설치 파일 만들기**를 누릅니다. 제작 도구는 직원용 설치 파일에 포함되지 않습니다.
+
+[Edwin Edition 제작 가이드](docs/editions.md)에서 상위 조직의 스킬 상속, 기능과 사내 LLM 제한, 별도 사내 폴더 사용법을 설명합니다. Windows 빌드 환경에서 아래 명령으로 예제를 만들 수 있습니다.
+
+```powershell
+pnpm edition preview platform
+pnpm edition build platform
+pnpm edition verify platform  # 선택 사항. 7-Zip 필요
+```
+
+사용자에게는 `dist/Edwin-platform-1.0.0-Setup.exe` 하나를 전달합니다. [플랫폼개발팀](editions/platform/edition.yaml)과 [품질검증팀](editions/qa/edition.yaml)은 같은 [전사 공통 구성](editions/company/edition.yaml)을 상속합니다.
+
 ## 빌드
 
 Windows에서:

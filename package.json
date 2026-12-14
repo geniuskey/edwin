@@ -7,6 +7,8 @@
     "tauri": "tauri",
     "dev": "tauri dev",
     "build": "tauri build",
+    "builder": "cargo run --quiet -p edwin-studio",
+    "edition": "cargo run --quiet -p edwin-builder --",
     "icons": "tauri icon src-tauri/icons/source.png"
   },
   "devDependencies": {

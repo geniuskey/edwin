@@ -1,6 +1,7 @@
 //! Shared services for jobs: HTTP client, settings, secrets, PATH, logs.
 
 use crate::browser::BrowserManager;
+use crate::edition::{Bundle, Edition, Feature};
 use crate::llm::LlmConfig;
 use crate::settings::{LlmSettings, Secret, SecretStore, Settings};
 use crate::shell::{self, ShellEnv};
@@ -46,6 +47,8 @@ pub struct KeyBinding {
 }
 
 pub struct Context {
+    edition: Option<Edition>,
+    packaged: Vec<crate::skill::Skill>,
     pub http: reqwest::Client,
     pub settings: RwLock<Settings>,
     pub settings_path: Option<PathBuf>,
@@ -89,6 +92,8 @@ impl Context {
         log_dir: PathBuf,
     ) -> Self {
         Self {
+            edition: None,
+            packaged: vec![],
             http: reqwest::Client::builder()
                 .redirect(crate::llm::redirect_policy())
                 .build()
@@ -101,6 +106,33 @@ impl Context {
             browser: BrowserManager::new(default_browser_profile()),
             skills_dir: None,
             guides_dir: None,
+        }
+    }
+
+    pub fn with_bundle(mut self, bundle: Bundle) -> anyhow::Result<Self> {
+        let (edition, skills) = bundle.load()?;
+        if !edition.policy.allow_personal_skills {
+            self.skills_dir = None;
+            self.guides_dir = None;
+        }
+        self.packaged = skills;
+        self.edition = Some(edition);
+        Ok(self)
+    }
+
+    pub fn edition(&self) -> Option<&Edition> {
+        self.edition.as_ref()
+    }
+
+    pub fn enabled(&self, feature: Feature) -> bool {
+        self.edition().is_none_or(|e| e.enabled(feature))
+    }
+
+    pub fn require(&self, feature: Feature) -> Result<(), String> {
+        if self.enabled(feature) {
+            Ok(())
+        } else {
+            Err("이 배포판에서 사용할 수 없는 기능입니다".into())
         }
     }
 
@@ -124,6 +156,32 @@ impl Context {
             .filter(|d| !d.is_empty())
             .map(PathBuf::from)
             .collect();
+        if let Some(e) = self.edition() {
+            let mut skills = self.packaged.clone();
+            let mut errors = vec![];
+            if e.policy.allow_personal_skills {
+                let (extra, issues) = crate::skill::catalog_from(
+                    &crate::skill::Dirs {
+                        legacy_guides: self.guides_dir.as_deref(),
+                        user: self.skills_dir.as_deref(),
+                        ..Default::default()
+                    },
+                    false,
+                );
+                errors = issues;
+                for mut s in extra {
+                    if skills.iter().any(|x| x.name == s.name) || !e.permit_skill(&mut s) {
+                        errors.push(format!(
+                            "{}: 조직 스킬과 중복되거나 배포판에서 허용되지 않습니다",
+                            s.name
+                        ));
+                    } else {
+                        skills.push(s);
+                    }
+                }
+            }
+            return (skills, errors);
+        }
         crate::skill::catalog(&crate::skill::Dirs {
             team: &team,
             legacy_guides: self.guides_dir.as_deref(),
@@ -147,16 +205,24 @@ impl Context {
     }
 
     pub fn settings(&self) -> Settings {
-        self.settings
+        let mut s = self
+            .settings
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone();
+        if let Some(e) = self.edition() {
+            e.apply(&mut s);
+        }
+        s
     }
 
     /// Save `s`. The origin the API key is bound to is kept as it is; only
     /// [`Self::set_llm_key`] changes it. A stored key not yet bound is first
     /// bound to the previously saved base URL, so the new one does not take it.
     pub fn save_settings(&self, mut s: Settings) -> std::io::Result<()> {
+        if let Some(e) = self.edition() {
+            e.apply(&mut s);
+        }
         let previous = self.settings().llm;
         s.llm.key_origin = previous.key_origin.clone();
         if s.llm.key_origin.is_empty()
@@ -216,6 +282,9 @@ impl Context {
                     base_url: base_url.unwrap_or(&s.llm.base_url).to_string(),
                     ..s.llm.clone()
                 };
+                if let Some(e) = self.edition() {
+                    e.check_endpoint(&target.base_url)?;
+                }
                 let base = resolve_base(&target).0;
                 let bound =
                     origin(&base).ok_or("LLM API 주소가 올바르지 않아 키를 저장할 수 없습니다")?;
@@ -281,7 +350,7 @@ impl Context {
         let stored = self.stored_llm_key().filter(|_| bound_here);
         let openai = Some(here.as_str()) == origin(OPENAI_BASE).as_deref();
         let key = stored.or_else(|| {
-            (openai || base_from_env)
+            (self.edition.is_none() && (openai || base_from_env))
                 .then(|| env("OPENAI_API_KEY"))
                 .flatten()
         });
@@ -303,10 +372,18 @@ impl Context {
     /// The stored key goes only to the origin it was saved for (see
     /// [`Self::set_llm_key`]), so `s` may hold an unsaved, untrusted URL.
     pub fn llm_connection(&self, s: &LlmSettings) -> Result<LlmConfig, String> {
+        if let Some(e) = self.edition() {
+            e.check_endpoint(&s.base_url)?;
+        }
         let (base_url, base_from_env) = resolve_base(s);
         let model = Some(s.model.trim().to_string())
             .filter(|v| !v.is_empty())
-            .or_else(|| env("EDWIN_LLM_MODEL"))
+            .or_else(|| {
+                self.edition
+                    .is_none()
+                    .then(|| env("EDWIN_LLM_MODEL"))
+                    .flatten()
+            })
             .unwrap_or_default();
         let headers = crate::llm::parse_headers(&s.headers)
             .map_err(|e| format!("추가 헤더 설정 오류: {e}"))?;
@@ -316,7 +393,7 @@ impl Context {
             api_key: None,
             key_header: s.api_key_header.clone(),
             headers,
-            vision: s.vision,
+            vision: s.vision && self.edition().is_none_or(|e| e.policy.allow_screenshots),
         };
         let url = cfg.endpoint()?;
         let (key, trusted) = self.llm_key_for(&url, base_from_env);
@@ -328,6 +405,7 @@ impl Context {
     /// The token to use for GitHub, in order: stored in Edwin, environment,
     /// GitHub CLI.
     pub async fn github_token(&self, cancel: &CancellationToken) -> Option<(String, TokenSource)> {
+        self.require(Feature::Github).ok()?;
         if let Some(t) = self
             .secrets
             .get(Secret::GitHubToken)

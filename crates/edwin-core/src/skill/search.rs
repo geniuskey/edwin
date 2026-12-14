@@ -443,10 +443,15 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    fn new(skills: Vec<Skill>, errors: Vec<String>) -> Self {
+    fn new(
+        skills: Vec<Skill>,
+        errors: Vec<String>,
+        edition: Option<&crate::edition::Edition>,
+    ) -> Self {
         // A skill may take a task's name; it is then the one that runs.
         let entries = TASKS
             .iter()
+            .filter(|t| edition.is_none_or(|e| e.allows_task(t.name)))
             .filter(|t| skills.iter().all(|s| s.name != t.name))
             .map(Entry::task)
             .chain(skills.iter().map(Entry::skill))
@@ -481,7 +486,7 @@ impl SkillIndex {
     /// Read the skills again.
     pub fn reload(&self, ctx: &Context) -> Arc<Loaded> {
         let (skills, errors) = ctx.skill_catalog();
-        let loaded = Arc::new(Loaded::new(skills, errors));
+        let loaded = Arc::new(Loaded::new(skills, errors, ctx.edition()));
         *self.loaded.lock().unwrap() = Some(loaded.clone());
         loaded
     }
@@ -736,7 +741,7 @@ mod tests {
         let web = super::super::test_skill(
             "---\nname: web-task\ndescription: d\nedwin:\n  title: 내 웹 작업\n---\nbody\n",
         );
-        let loaded = Loaded::new(vec![web], vec![]);
+        let loaded = Loaded::new(vec![web], vec![], None);
         assert_eq!(loaded.count(), TASKS.len());
         let e = loaded.entries.iter().find(|e| e.hit.name == "web-task");
         assert_eq!(e.unwrap().hit.kind, HitKind::Agent);

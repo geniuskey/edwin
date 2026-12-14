@@ -1,0 +1,44 @@
+{
+  "productName": "Edwin Builder",
+  "version": "0.1.0",
+  "identifier": "com.euiyun.edwin.builder.studio",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Edwin Builder",
+        "width": 1180,
+        "height": 792,
+        "minWidth": 940,
+        "minHeight": 650,
+        "center": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+      "capabilities": [
+        {
+          "identifier": "studio",
+          "windows": [
+            "main"
+          ],
+          "permissions": [
+            "core:default",
+            "core:window:allow-destroy"
+          ]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../../src-tauri/icons/icon.ico",
+      "../../src-tauri/icons/icon.png"
+    ]
+  }
+}

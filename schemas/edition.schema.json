@@ -1,0 +1,144 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Edwin Edition",
+  "definitions": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "$ref": "#/definitions/id"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,4})(\\.(0|[1-9][0-9]{0,4})){2}$"
+    },
+    "extends": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/id"
+      },
+      "uniqueItems": true
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/id"
+      },
+      "uniqueItems": true
+    },
+    "overrides": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/id"
+      },
+      "uniqueItems": true
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "github": {
+          "type": "boolean"
+        },
+        "setup": {
+          "type": "boolean"
+        },
+        "repos": {
+          "type": "boolean"
+        },
+        "browser": {
+          "type": "boolean"
+        },
+        "webTask": {
+          "type": "boolean"
+        },
+        "guide": {
+          "type": "boolean"
+        },
+        "recorder": {
+          "type": "boolean"
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowPersonalSkills": {
+          "type": "boolean"
+        },
+        "allowExternalLlm": {
+          "type": "boolean"
+        },
+        "allowCustomEndpoint": {
+          "type": "boolean"
+        },
+        "allowScreenshots": {
+          "type": "boolean"
+        },
+        "allowedSites": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$"
+          },
+          "uniqueItems": true
+        },
+        "allowExternalLLM": {
+          "type": "boolean"
+        }
+      },
+      "not": {
+        "required": [
+          "allowExternalLLM",
+          "allowExternalLlm"
+        ]
+      }
+    },
+    "branding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "organization": {
+          "type": "string"
+        },
+        "support": {
+          "type": "string"
+        }
+      }
+    },
+    "llm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "baseUrl": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://[^\\s@?#]+$"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "baseUrl",
+        "model"
+      ]
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "version"
+  ]
+}

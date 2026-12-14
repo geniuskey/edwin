@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edwin Builder</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="shell">
+<nav>
+  <div class="brand"><svg width="34" height="34" viewBox="0 0 36 36"><rect width="36" height="36" fill="#405ce6" rx="10"/><path fill="white" d="m6 12 12-6 12 6-12 6z"/><path d="m7 18 11 5.5L29 18M7 24l11 5.5L29 24" stroke="white" stroke-width="2.5" fill="none" stroke-linejoin="round"/></svg>Edwin <span>Builder</span></div>
+  <div class="navhead"><strong>조직별 배포판</strong><button id="refresh" class="plain" title="목록 새로고침" aria-label="목록 새로고침" data-icon="refresh"></button></div>
+  <div id="tree"></div>
+  <button id="new" data-icon="plus">새 배포판</button>
+  <div class="navbottom">
+    <button class="plain" id="output" data-icon="folder">결과 폴더 열기</button>
+    <button class="plain" id="root" title="작업 폴더 변경"><span data-icon="drive"></span><span>작업 폴더<b id="rootpath">editions</b></span><span data-icon="swap"></span></button>
+  </div>
+</nav>
+<div id="empty" hidden><span data-icon="layers"></span><h2>배포판을 선택하세요</h2><p></p><button data-icon="folder" id="choose">작업 폴더 선택</button></div>
+<main hidden>
+<header>
+  <div><div id="crumb"></div><h1></h1></div>
+  <div class="row"><span id="dirty" hidden>저장 안 됨</span><button class="plain" id="location" data-icon="folder" title="배포판 폴더 열기" aria-label="배포판 폴더 열기"></button><button id="save" data-icon="save">설정 저장</button></div>
+</header>
+<div class="columns">
+  <section class="editor">
+    <div id="tabs"><button data-tab="skills" data-icon="grid" class="on">스킬 구성</button><button data-tab="config" data-icon="tune">배포판 설정</button><button data-tab="policy" data-icon="shield">보안 정책</button></div>
+    <div class="panel" id="skills">
+      <div class="section-title"><h2>스킬 목록 <span id="count"></span></h2><button id="import" data-icon="plus" title="선택한 폴더의 스킬 파일을 현재 조직에 복사">스킬 가져오기</button></div>
+      <label class="search" data-icon="search"><input type="search" id="query" placeholder="스킬 이름 또는 ID 검색" aria-label="스킬 검색"></label>
+      <div id="cards"></div>
+    </div>
+    <div class="panel" id="config" hidden></div>
+    <div class="panel" id="policy" hidden></div>
+  </section>
+  <aside>
+    <div class="package">
+      <div class="section-title"><h2>설치 패키지</h2><span id="status" role="status"></span></div>
+      <div class="art">
+        <svg width="150" height="106" viewBox="0 0 150 106" aria-hidden="true">
+          <defs>
+            <linearGradient id="box"><stop stop-color="#577cf9"/><stop offset="1" stop-color="#345be4"/></linearGradient>
+            <linearGradient id="lid" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#c5d7ff"/><stop offset="1" stop-color="#7a99fb"/></linearGradient>
+          </defs>
+          <path fill="#dbe3fe" d="m10 78 56-26 73 26-62 27z"/>
+          <path fill="url(#box)" d="m29 29 46 21v52L29 80z"/>
+          <path fill="#2949b7" d="m75 50 46-21v51l-46 22z"/>
+          <path fill="url(#lid)" d="M29 29 75 8l46 21-46 21z"/>
+          <path fill="#edf4ff" d="M48 20 58 16l46 21-10 5z"/>
+          <path fill="#afc9ff" d="m94 42 10-5v16l-10 5z"/>
+          <path stroke="#fff" opacity=".65" fill="none" d="m29 29 46 21 46-21M75 50v52"/>
+          <g fill="#fff" transform="matrix(1 .47 0 1 41 50)"><path d="M0 2 8 1V10H0zM9 .9 19 0v10H9zM0 11h8v9l-8-1zM9 11h10v10l-10-1z"/></g>
+        </svg>
+        <strong id="filename"></strong><small>Windows · EXE</small>
+      </div>
+      <dl><dt>버전</dt><dd id="ver"></dd><dt>포함 스킬</dt><dd id="amount"></dd><dt>LLM 연결</dt><dd id="model"></dd></dl>
+      <label class="option"><span>오프라인 설치<span>WebView2 설치 파일 포함</span></span><input id="offline" class="switch" type="checkbox"></label>
+      <div id="problem" hidden role="alert"></div>
+      <button id="build" class="primary" data-icon="box">설치 파일 만들기</button>
+      <button id="verify" class="plain" data-icon="shield" title="7-Zip으로 기존 설치 파일의 구성 검사">기존 설치 파일 검증</button>
+    </div>
+    <button id="preview" data-icon="file">최종 구성 미리보기</button>
+  </aside>
+</div>
+</main>
+</div>
+<dialog id="modal"><form id="form"><h2></h2><div class="content"></div><div class="actions"></div></form></dialog>
+<div role="status" id="notice" hidden></div>
+<script src="studio.js"></script>
+</body>
+</html>

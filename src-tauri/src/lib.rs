@@ -5,6 +5,7 @@ mod overlay;
 
 use edwin_core::CancellationToken;
 use edwin_core::context::TokenSource;
+use edwin_core::edition::{Bundle, Edition, Feature};
 use edwin_core::launcher::{OpenWith, RepoHit, RepoIndex, UsageLog};
 use edwin_core::model::{DesktopGuideView, Job, JobStatus, Response};
 use edwin_core::settings::{KeyringStore, Secret, Settings};
@@ -188,6 +189,9 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
 /// Rescan repositories in the background; tell the UI when done.
 fn refresh_repos(app: &AppHandle, max_age: std::time::Duration) {
     let state = app.state::<AppState>();
+    if !state.jobs.context().enabled(Feature::Repos) {
+        return;
+    }
     let roots = state.jobs.context().settings().roots();
     let app = app.clone();
     state.repos.refresh(roots, max_age, move || {
@@ -249,6 +253,7 @@ async fn launcher_open(
     path: String,
     with: String,
 ) -> Result<String, String> {
+    state.jobs.context().require(Feature::Repos)?;
     let repo = state
         .repos
         .get(&path)
@@ -342,6 +347,7 @@ async fn record_guide(
     state: tauri::State<'_, AppState>,
     start: String,
 ) -> Result<edwin_core::browser::recorder::Recording, String> {
+    state.jobs.context().require(Feature::Recorder)?;
     recording::start_url(&start)?;
     let stop = CancellationToken::new();
     {
@@ -377,6 +383,7 @@ fn save_recording(
     steps: Vec<DraftStep>,
 ) -> Result<String, String> {
     let ctx = state.jobs.context();
+    ctx.require(Feature::Recorder)?;
     let dir = ctx
         .skills_dir
         .as_deref()
@@ -419,6 +426,7 @@ fn clear_finished(app: AppHandle, state: tauri::State<'_, AppState>) {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsView {
+    edition: Option<Edition>,
     settings: Settings,
     active_hotkey: Option<String>,
     llm_key_stored: bool,
@@ -437,11 +445,13 @@ struct SettingsView {
 fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsView {
     let ctx = state.jobs.context();
     SettingsView {
+        edition: ctx.edition().cloned(),
         settings: ctx.settings(),
         active_hotkey: state.hotkey.lock().unwrap().clone(),
         llm_key_stored: ctx.secrets.get(Secret::LlmApiKey).is_some(),
         llm_key_binding: ctx.llm_key_binding(None),
-        llm_key_from_env: std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty()),
+        llm_key_from_env: ctx.edition().is_none()
+            && std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty()),
         github_token_stored: ctx.secrets.get(Secret::GitHubToken).is_some(),
         browser_path: edwin_core::browser::find_executable(&ctx.settings().browser)
             .map(|p| p.display().to_string()),
@@ -527,6 +537,7 @@ struct GitHubStatus {
 async fn github_status(state: tauri::State<'_, AppState>) -> Result<GitHubStatus, String> {
     let ctx = state.jobs.context().clone();
     let cancel = CancellationToken::new();
+    ctx.require(Feature::Github)?;
     let Some((token, source)) = ctx.github_token(&cancel).await else {
         return Ok(GitHubStatus {
             connected: false,
@@ -560,6 +571,7 @@ async fn github_connect(
     state: tauri::State<'_, AppState>,
     token: String,
 ) -> Result<String, String> {
+    state.jobs.context().require(Feature::Github)?;
     let token = token.trim().to_string();
     if token.is_empty() {
         return Err("토큰을 입력하세요".into());
@@ -578,6 +590,7 @@ async fn github_connect(
 
 #[tauri::command]
 fn github_disconnect(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.jobs.context().require(Feature::Github)?;
     state
         .jobs
         .context()
@@ -636,6 +649,7 @@ async fn llm_models(
 #[tauri::command]
 async fn open_browser(state: tauri::State<'_, AppState>) -> Result<String, String> {
     let ctx = state.jobs.context().clone();
+    ctx.require(Feature::Browser)?;
     match ctx.browser.show(&ctx.settings().browser).await {
         Ok(true) => Ok("opened".into()),
         Ok(false) => Ok("busy".into()),
@@ -647,6 +661,9 @@ async fn open_browser(state: tauri::State<'_, AppState>) -> Result<String, Strin
 #[tauri::command]
 async fn warm_browser(state: tauri::State<'_, AppState>) -> Result<(), ()> {
     let ctx = state.jobs.context().clone();
+    if !ctx.enabled(Feature::Browser) {
+        return Ok(());
+    }
     let _ = ctx.browser.warm(&ctx.settings().browser).await;
     Ok(())
 }
@@ -717,6 +734,15 @@ async fn pick_folder(app: AppHandle) -> Option<String> {
 
 #[tauri::command]
 fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    if app
+        .state::<AppState>()
+        .jobs
+        .context()
+        .edition()
+        .is_some_and(|e| !e.allows_url(&url))
+    {
+        return Err("조직에서 허용하지 않은 사이트입니다".into());
+    }
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("웹 주소만 열 수 있습니다".into());
     }
@@ -781,7 +807,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(app.default_window_icon().cloned().expect("app icon"))
-        .tooltip("Edwin")
+        .tooltip(&app.package_info().name)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
@@ -822,12 +848,30 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+            #[cfg(edwin_edition)]
+            let bundle = Some(serde_json::from_str::<Bundle>(include_str!(env!(
+                "EDWIN_EDITION_FILE"
+            )))?);
+            #[cfg(not(edwin_edition))]
+            let bundle: Option<Bundle> = None;
+            let identifier = &app.config().identifier;
+            if identifier
+                != &bundle
+                    .as_ref()
+                    .map(|b| b.edition.identifier())
+                    .unwrap_or_else(|| "com.euiyun.edwin".into())
+            {
+                return Err("설치 프로그램과 배포판 ID가 일치하지 않습니다".into());
+            }
             let handle = app.handle().clone();
             let config_dir = app.path().app_config_dir()?;
             let log_dir = app.path().app_log_dir()?.join("jobs");
             let settings_path = config_dir.join("settings.json");
             let first_run = !settings_path.exists();
-            let (settings, settings_problem) = Settings::load_checked(&settings_path);
+            let (mut settings, settings_problem) = Settings::load_checked(&settings_path);
+            if let Some(b) = &bundle {
+                b.edition.apply(&mut settings);
+            }
             if first_run {
                 // Marks the first run as done.
                 let _ = settings.save(&settings_path);
@@ -844,17 +888,19 @@ pub fn run() {
             }
             // Sign-ins made in Edwin's browser persist here.
             let browser_profile = app.path().app_local_data_dir()?.join("browser-profile");
-            let ctx = Arc::new(
-                Context::new(
-                    settings,
-                    Some(settings_path),
-                    Arc::new(KeyringStore),
-                    log_dir,
-                )
-                .with_browser_profile(browser_profile)
-                .with_skills_dir(config_dir.join("skills"))
-                .with_guides_dir(config_dir.join("guides")),
-            );
+            let mut ctx = Context::new(
+                settings,
+                Some(settings_path),
+                Arc::new(KeyringStore(identifier.clone())),
+                log_dir,
+            )
+            .with_browser_profile(browser_profile)
+            .with_skills_dir(config_dir.join("skills"))
+            .with_guides_dir(config_dir.join("guides"));
+            if let Some(bundle) = bundle {
+                ctx = ctx.with_bundle(bundle)?;
+            }
+            let ctx = Arc::new(ctx);
             if !first_run && settings_ok {
                 let _ = ctx.migrate_key_origin();
             }

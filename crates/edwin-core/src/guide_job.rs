@@ -174,6 +174,15 @@ async fn tour(
 
         // follow_visible_tab refreshed the URL. Wait without putting a
         // bubble over the sign-in buttons or inspecting the form.
+        if jc
+            .ctx()
+            .edition()
+            .is_some_and(|e| !e.allows_url(&browser.current_url()))
+        {
+            return Err(JobError::Failed(
+                "조직에서 허용하지 않은 사이트로 이동했습니다".into(),
+            ));
+        }
         if guide.site == "github.com" && github_sign_in(&browser.current_url()) {
             or_cancel(jc, tokio::time::sleep(TICK)).await?;
             continue;
