@@ -47,6 +47,7 @@ const BUILT_IN: &[(&str, &str, Option<&str>)] = &[
     built_in!(guide "github-actions"),
     built_in!(guide "first-web-page"),
     built_in!(guide "opencode-start"),
+    built_in!(guide "claude-settings"),
     built_in!(agent "tech-terms"),
     // After tech-terms: "이 에러 무슨 뜻이야" is about the error.
     built_in!(agent "error-explainer"),
@@ -667,6 +668,11 @@ references/rooms.md를 읽는다.
         assert_eq!(pick("opencode 설치하는 법 알려줘"), Some("opencode-start"));
         assert_eq!(pick("터미널 어떻게 열어?"), Some("opencode-start"));
         assert_eq!(
+            pick(".claude/settings.json 고치는 법 알려줘"),
+            Some("claude-settings")
+        );
+        assert_eq!(pick("Claude Code 권한 설정 방법"), Some("claude-settings"));
+        assert_eq!(
             pick("터미널이랑 명령 프롬프트 차이가 뭐예요?"),
             Some("tech-terms")
         );
@@ -787,6 +793,7 @@ references/rooms.md를 읽는다.
                 "github-new-repo",
                 "first-web-page",
                 "opencode-start",
+                "claude-settings",
                 "tech-terms",
                 "error-explainer",
                 "room-booking",

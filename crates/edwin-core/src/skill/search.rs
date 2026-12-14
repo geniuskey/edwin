@@ -662,7 +662,7 @@ mod tests {
         // The whole query in the title.
         assert_eq!(names(&find("github pages"))[0], "github-pages");
         assert_eq!(names(&find("pages"))[0], "github-pages");
-        assert_eq!(r.total, TASKS.len() + 7);
+        assert_eq!(r.total, TASKS.len() + 8);
         assert_eq!(r.matches, 4);
     }
 
@@ -707,6 +707,7 @@ mod tests {
                 TASK_CATEGORY,
                 TASK_CATEGORY,
                 TASK_CATEGORY,
+                "AI 코딩 도구",
                 "GitHub",
                 "GitHub",
                 "GitHub",
@@ -717,7 +718,11 @@ mod tests {
             ]
         );
         assert!(r.hits[..3].iter().all(|h| h.kind == HitKind::Task));
-        assert_eq!(r.hits[3].title, "GitHub Actions 첫 워크플로 만들기");
+        assert_eq!(
+            r.hits[3].title,
+            "Claude Code 설정 파일(settings.json) 고치기"
+        );
+        assert_eq!(r.hits[4].title, "GitHub Actions 첫 워크플로 만들기");
     }
 
     #[test]
