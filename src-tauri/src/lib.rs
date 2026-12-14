@@ -8,6 +8,7 @@ use edwin_core::context::TokenSource;
 use edwin_core::launcher::{OpenWith, RepoHit, RepoIndex, UsageLog};
 use edwin_core::model::{DesktopGuideView, Job, JobStatus, Response};
 use edwin_core::settings::{KeyringStore, Secret, Settings};
+use edwin_core::skill::recording::{self, DraftStep};
 use edwin_core::skill::search::{Scope, SkillHit, SkillIndex};
 use edwin_core::{Context, EventSink, JobManager};
 use serde::Serialize;
@@ -29,6 +30,7 @@ const AUTOSTART_ARG: &str = "--autostart";
 
 struct AppState {
     jobs: JobManager,
+    recorder: Mutex<Option<CancellationToken>>,
     /// Keep the launcher open while a native dialog has focus.
     pinned: AtomicBool,
     /// Hide on blur only after the shown launcher really got focus: Windows may
@@ -332,6 +334,54 @@ fn refresh_skills(state: tauri::State<'_, AppState>) -> SkillsLoaded {
         errors: loaded.errors.clone(),
         dir: ctx.skills_dir.as_ref().map(|d| d.display().to_string()),
     }
+}
+
+#[tauri::command]
+async fn record_guide(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    start: String,
+) -> Result<edwin_core::browser::recorder::Recording, String> {
+    recording::start_url(&start)?;
+    let stop = CancellationToken::new();
+    {
+        let mut active = state.recorder.lock().unwrap();
+        if active.is_some() {
+            return Err("이미 녹화 중입니다".into());
+        }
+        *active = Some(stop.clone());
+    }
+    hide_launcher(&app);
+    let ctx = state.jobs.context();
+    let result = ctx
+        .browser
+        .record_guide(&ctx.settings().browser, &start, stop)
+        .await;
+    state.recorder.lock().unwrap().take();
+    show_launcher(&app);
+    result.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn stop_recording(state: tauri::State<'_, AppState>) {
+    if let Some(stop) = state.recorder.lock().unwrap().as_ref() {
+        stop.cancel();
+    }
+}
+
+#[tauri::command(async)]
+fn save_recording(
+    state: tauri::State<'_, AppState>,
+    title: String,
+    start: String,
+    steps: Vec<DraftStep>,
+) -> Result<String, String> {
+    let ctx = state.jobs.context();
+    let dir = ctx
+        .skills_dir
+        .as_deref()
+        .ok_or("개인 스킬 폴더가 없습니다")?;
+    recording::save(dir, &title, &start, &steps)
 }
 
 #[tauri::command]
@@ -689,11 +739,15 @@ fn open_path(
         && target
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("log"));
-    let is_skills = ctx
-        .skills_dir
-        .as_deref()
-        .and_then(canon)
-        .is_some_and(|d| target == d);
+    let is_skills = ctx.skills_dir.as_deref().and_then(canon).is_some_and(|d| {
+        target == d
+            || (target.parent() == Some(d.as_path())
+                && target.is_dir()
+                && target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("recorded-")))
+    });
     if !(is_log || is_skills) {
         return Err("Edwin이 만든 로그나 스킬 폴더만 열 수 있습니다".into());
     }
@@ -712,6 +766,7 @@ fn quit(app: AppHandle) {
 fn quit_app(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        stop_recording(app.state::<AppState>());
         let ctx = app.state::<AppState>().jobs.context().clone();
         ctx.browser.shutdown().await;
         app.exit(0);
@@ -812,6 +867,7 @@ pub fn run() {
             let usage = UsageLog::new(Some(config_dir.join("launcher-usage.json")));
             app.manage(AppState {
                 jobs,
+                recorder: Mutex::new(None),
                 pinned: AtomicBool::new(false),
                 focused_since_show: AtomicBool::new(false),
                 show_on_load: AtomicBool::new(!std::env::args().any(|a| a == AUTOSTART_ARG)),
@@ -886,6 +942,9 @@ pub fn run() {
             launcher_search,
             launcher_open,
             refresh_skills,
+            record_guide,
+            stop_recording,
+            save_recording,
             start_guide,
             list_jobs,
             respond,

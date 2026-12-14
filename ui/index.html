@@ -33,6 +33,49 @@
 
         <section id="jobs" aria-live="polite"></section>
 
+        <section id="recorder" class="settings" hidden aria-label="가이드 녹화기">
+          <div class="row rec-head">
+            <h2>가이드 녹화기</h2>
+            <span id="rec-status" class="muted"></span>
+            <button id="rec-close" class="btn small">닫기</button>
+          </div>
+          <p id="rec-msg" role="status" hidden></p>
+          <form id="rec-setup">
+            <label for="rec-url">시작할 웹페이지</label>
+            <div class="row">
+              <input type="text" id="rec-url" placeholder="https://example.com" autocomplete="off" required maxlength="2048" />
+              <button class="btn primary">녹화 시작</button>
+            </div>
+            <p class="hint">Edwin 새 탭에 녹화 표시가 뜨면 직접 시범을 보이세요. 같은 사이트의 클릭과 입력 동작을 단계로 만듭니다.</p>
+            <p class="hint">입력값은 읽지 않습니다. 주소 경로, 버튼 이름, 요소 식별자가 포함될 수 있으니 로그인과 개인 작업 중에는 일시 정지하세요.</p>
+          </form>
+          <div id="rec-active" hidden>
+            <p>Edwin 브라우저의 녹화 탭에서 시범을 진행하세요. 녹화를 끝내면 단계를 편집할 수 있습니다.</p>
+            <button id="rec-stop" class="btn primary">녹화 끝내기</button>
+          </div>
+          <form id="rec-edit" hidden>
+            <label for="rec-name">가이드 이름</label>
+            <input type="text" id="rec-name" required maxlength="100" placeholder="예) 프로젝트에 새 이슈 만들기" />
+            <p class="hint" id="rec-origin"></p>
+            <p class="hint">경로가 바뀌면 자동으로 진행합니다. 그 외에는 ‘다음’을 눌러요. 저장 전에 개인 정보가 없는지 확인하세요.</p>
+            <div id="rec-steps"></div>
+            <div class="actions">
+              <button type="button" id="rec-add" class="btn">+ 설명 추가</button>
+              <button type="button" id="rec-discard" class="btn ghost danger">초안 버리기</button>
+              <button id="rec-save" class="btn primary">내 가이드에 저장</button>
+            </div>
+          </form>
+          <div id="rec-saved" hidden>
+            <strong id="rec-title"></strong>
+            <p>입력창에서 이름으로 검색할 수 있습니다. 공유하려면 아래 폴더를 통째로 전달하세요.</p>
+            <div class="row">
+              <button id="rec-play" class="btn primary">가이드 실행</button>
+              <button id="rec-folder" class="btn">공유할 폴더 열기</button>
+              <button id="rec-new" class="btn ghost">새 녹화</button>
+            </div>
+          </div>
+        </section>
+
         <section id="settings" class="settings" hidden>
           <h2>설정</h2>
 
@@ -164,5 +207,6 @@
       </footer>
     </div>
     <script src="app.js"></script>
+    <script src="recorder.js"></script>
   </body>
 </html>

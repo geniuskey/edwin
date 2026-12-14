@@ -3,6 +3,7 @@
 //! are compiled in; team and personal folders add or replace them by name.
 //! The rules are in `docs/skills.md`.
 
+pub mod recording;
 pub mod search;
 
 use crate::guide::{self, Guide};

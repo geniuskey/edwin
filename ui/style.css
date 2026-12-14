@@ -174,6 +174,19 @@ input:focus, textarea:focus { outline: 1px solid var(--accent); border-color: va
 .about p { margin: 2px 0; }
 .error { color: var(--bad); }
 
+.rec-head { margin-bottom: 16px; }
+.rec-head h2 { margin: 0; }
+#rec-close, #rec-save { margin-left: auto; }
+#rec-msg { color: var(--warn); }
+#rec-origin { overflow-wrap: anywhere; }
+#rec-steps .card { background: var(--panel); }
+#rec-steps .row strong { color: var(--accent-2); font: 600 13px var(--mono); }
+#rec-steps textarea { margin: 8px 0 4px; resize: vertical; }
+#rec-steps summary { color: var(--muted); font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }
+#rec-steps details input { font: 12px var(--mono); }
+#rec-steps label { margin: 8px 0 4px; }
+#rec-edit .actions { position: sticky; bottom: -12px; background: var(--bg); padding: 10px 0; border-top: 1px solid var(--line); }
+
 /* Web tasks */
 .step.note { color: var(--muted); font-size: 12px; font-style: italic; padding-left: 24px; }
 .question { margin: 4px 0 10px; white-space: pre-wrap; }

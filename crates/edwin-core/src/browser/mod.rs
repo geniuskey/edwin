@@ -4,6 +4,7 @@
 
 pub mod cdp;
 pub mod keys;
+pub mod recorder;
 pub mod tools;
 
 use anyhow::{Context as _, Result, anyhow, bail};

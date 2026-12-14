@@ -610,6 +610,7 @@ const REPO_ACTIONS = [
 ];
 const COMMANDS = [
   { title: "설정 열기", sub: "단축키, LLM API, GitHub 계정, 브라우저, 스킬 폴더", words: "settings 단축키 llm api 키 토큰 github 계정 모델", run: () => showSettings() },
+  { title: "가이드 녹화기", sub: "웹에서 직접 시범을 보이고 단계별 가이드로 저장합니다", words: "record recorder 튜토리얼 만들기 녹화", run: () => showRecorder() },
   { title: "Edwin 브라우저 열기", sub: "웹 작업에 쓰는 브라우저 창을 열어 사이트에 미리 로그인합니다", words: "browser 로그인 login 웹", run: () => openBrowser() },
   { title: "스킬 폴더 열기", sub: "SKILL.md가 든 폴더를 넣으면 스킬이 추가됩니다", words: "skill folder 추가 개인", run: () => state.skillsDir && call("open_path", { path: state.skillsDir }) },
   { title: "끝난 작업 지우기", sub: "완료·실패·취소된 작업을 목록에서 지웁니다", words: "clear 정리 삭제", run: () => call("clear_finished") },
@@ -730,6 +731,7 @@ async function search() {
 }
 
 function currentView() {
+  if (!$("#recorder").hidden) return "recorder";
   if (!$("#settings").hidden) return "settings";
   return state.skill || res.scope !== "all" || res.query || !state.order.length ? "results" : "jobs";
 }
@@ -738,9 +740,11 @@ function syncView() {
   const view = currentView();
   resultsEl.hidden = view !== "results";
   jobsEl.hidden = view !== "jobs";
+  input.disabled = $("#toggle-settings").disabled = view === "recorder";
   const scopes = [["/", "스킬"], ["@", "저장소"], [">", "명령"]];
   const keys =
-    view === "settings"
+    view === "recorder" ? [["Esc", "녹화기 접기"]]
+    : view === "settings"
       ? [["Esc", "설정 닫기"]]
       : view === "jobs"
         ? [...scopes, ["↑", "이전 요청"], ["Esc", "닫기 (작업은 계속됨)"]]
@@ -1071,7 +1075,8 @@ chipEl.addEventListener("click", resetInput);
 
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || e.isComposing) return;
-  if (!$("#settings").hidden) showJobs();
+  if (!$("#recorder").hidden) closeRecorder();
+  else if (!$("#settings").hidden) showJobs();
   else if (state.skill) resetInput();
   else invoke("hide_window");
 });
@@ -1102,7 +1107,7 @@ const MAX_HEIGHT = 640;
 let fitted = 0;
 function fit() {
   const main = getComputedStyle($("#main"));
-  const shown = [resultsEl, jobsEl, $("#settings")].find((el) => !el.hidden);
+  const shown = [resultsEl, jobsEl, $("#settings"), $("#recorder")].find((el) => !el.hidden);
   const chrome = $(".bar").offsetHeight + $(".footer").offsetHeight + parseFloat(main.paddingTop) + parseFloat(main.paddingBottom) + 2;
   const height = Math.min(MAX_HEIGHT, Math.ceil(chrome + (shown?.offsetHeight ?? 0)));
   if (height === fitted) return;
@@ -1110,7 +1115,7 @@ function fit() {
   invoke("fit_window", { height }).catch(() => {});
 }
 const fitObserver = new ResizeObserver(fit);
-for (const el of [resultsEl, jobsEl, $("#settings")]) fitObserver.observe(el);
+for (const el of [resultsEl, jobsEl, $("#settings"), $("#recorder")]) fitObserver.observe(el);
 
 // ---- settings -------------------------------------------------------------
 

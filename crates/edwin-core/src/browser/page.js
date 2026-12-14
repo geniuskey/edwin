@@ -393,6 +393,7 @@
       if (d && shadowFocus(f)) d.opaque = true;
       return d;
     },
+    secret,
     secretAt: (x, y, n) => { const el = hitAt(x, y, n); return !!el && (secret(el) || opaque(el)); },
     focusedSecret: () => { const f = focused(); return !f ? "" : opaque(f) ? "frame" : shadowFocus(f) ? "shadow" : secret(f) ? "password" : ""; },
     scrollAt(x, y, dx, dy) {
