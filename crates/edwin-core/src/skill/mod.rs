@@ -46,6 +46,7 @@ const BUILT_IN: &[(&str, &str, Option<&str>)] = &[
     built_in!(guide "github-pages"),
     built_in!(guide "github-actions"),
     built_in!(guide "first-web-page"),
+    built_in!(guide "opencode-start"),
     built_in!(agent "tech-terms"),
     // After tech-terms: "이 에러 무슨 뜻이야" is about the error.
     built_in!(agent "error-explainer"),
@@ -275,7 +276,10 @@ impl Skill {
                 g.start = s.clone();
             }
             if g.site.is_empty() {
-                g.site = host_of(&g.start).unwrap_or_default();
+                g.site = match g.surface {
+                    guide::Surface::Web => host_of(&g.start).unwrap_or_default(),
+                    guide::Surface::Desktop => "Windows".into(),
+                };
             }
             let warnings = g.validate().map_err(|e| format!("guide.json: {e}"))?;
             self.warnings
@@ -634,7 +638,9 @@ references/rooms.md를 읽는다.
             }
             let g = s.guide.as_ref().unwrap();
             assert_eq!(g.id, s.name);
-            let site = if s.name.starts_with("github-") {
+            let site = if g.surface == guide::Surface::Desktop {
+                "Windows"
+            } else if s.name.starts_with("github-") {
                 "github.com"
             } else {
                 "www.w3schools.com"
@@ -657,6 +663,12 @@ references/rooms.md를 읽는다.
         assert_eq!(
             pick("GitHub에 저장소 만드는 법 알려줘"),
             Some("github-new-repo")
+        );
+        assert_eq!(pick("opencode 설치하는 법 알려줘"), Some("opencode-start"));
+        assert_eq!(pick("터미널 어떻게 열어?"), Some("opencode-start"));
+        assert_eq!(
+            pick("터미널이랑 명령 프롬프트 차이가 뭐예요?"),
+            Some("tech-terms")
         );
         assert_eq!(
             pick("깃허브 페이지로 웹사이트 올리는 법"),
@@ -774,6 +786,7 @@ references/rooms.md를 읽는다.
             [
                 "github-new-repo",
                 "first-web-page",
+                "opencode-start",
                 "tech-terms",
                 "error-explainer",
                 "room-booking",

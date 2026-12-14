@@ -644,7 +644,15 @@ mod tests {
             .map(str::to_string)
             .collect::<Vec<_>>();
         intro.sort();
-        assert_eq!(intro, ["error-explainer", "first-web-page", "tech-terms"]);
+        assert_eq!(
+            intro,
+            [
+                "error-explainer",
+                "first-web-page",
+                "opencode-start",
+                "tech-terms"
+            ]
+        );
         assert!(names(&find("비유")).contains(&"tech-terms"));
         assert!(names(&find("ENOENT")).contains(&"error-explainer"));
         assert!(names(&find("w3schools")).contains(&"first-web-page"));
@@ -654,7 +662,7 @@ mod tests {
         // The whole query in the title.
         assert_eq!(names(&find("github pages"))[0], "github-pages");
         assert_eq!(names(&find("pages"))[0], "github-pages");
-        assert_eq!(r.total, TASKS.len() + 6);
+        assert_eq!(r.total, TASKS.len() + 7);
         assert_eq!(r.matches, 4);
     }
 
@@ -702,6 +710,7 @@ mod tests {
                 "GitHub",
                 "GitHub",
                 "GitHub",
+                "Windows 입문",
                 "코딩 입문",
                 "코딩 입문",
                 "코딩 입문"

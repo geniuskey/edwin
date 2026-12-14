@@ -6,6 +6,7 @@ mod actions_job;
 pub mod browser;
 mod browser_job;
 pub mod context;
+mod desktop_guide_job;
 pub mod github;
 pub mod guide;
 mod guide_job;

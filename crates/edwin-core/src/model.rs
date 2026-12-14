@@ -274,6 +274,45 @@ pub struct GuideReport {
     pub finished: bool,
 }
 
+/// A rectangle on the screen, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// What a desktop guide shows now: the bubble and the highlight drawn over
+/// other apps. The app draws it; the user's buttons come back through
+/// [`crate::JobManager::guide_event`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopGuideView {
+    pub job_id: String,
+    pub guide_title: String,
+    /// The step shown, from 0.
+    pub idx: usize,
+    pub total: usize,
+    pub title: String,
+    /// Light markup: **bold**, `code`, line breaks, "- " lists.
+    pub body: String,
+    pub tip: Option<String>,
+    /// Text to copy, shown with a copy button.
+    pub code: Option<String>,
+    /// Label of a button that opens the step's program ("터미널 열어 주기").
+    pub open_label: Option<String>,
+    /// The step has no condition: the user presses Next (Finish on the last).
+    pub manual: bool,
+    pub last: bool,
+    /// Show "잘했어요!" for a moment before the next step.
+    pub celebrate: bool,
+    /// The element to point at.
+    pub highlight: Option<ScreenRect>,
+    /// Keep the bubble off this area (the highlight, or the window in use).
+    pub avoid: Option<ScreenRect>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum JobResult {

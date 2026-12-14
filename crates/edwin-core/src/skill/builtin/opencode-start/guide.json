@@ -1,0 +1,90 @@
+{
+  "surface": "desktop",
+  "steps": [
+    {
+      "title": "터미널을 열고 opencode를 켜 봐요",
+      "body": "안녕하세요, Edwin이에요! 지금부터 **터미널**을 열고 **opencode**를 설치해 켜는 방법을 한 단계씩 알려 드릴게요.\n제가 노란 테두리로 가리키는 곳을 직접 눌러 보세요. 잘하면 자동으로 다음 단계로 넘어가요.",
+      "tip": "이 말풍선은 위쪽 머리글을 끌어 옮길 수 있어요. 언제든 ✕로 끝낼 수 있어요."
+    },
+    {
+      "title": "시작 단추 누르기",
+      "body": "화면 맨 아래 줄을 **작업 표시줄**이라고 해요. 앱을 켜고 바꾸는 곳이에요.\n노란 테두리로 표시한 **시작** 단추(Windows 로고)를 눌러 보세요.",
+      "tip": "키보드의 **Windows 키**(⊞)를 눌러도 시작 메뉴가 열려요.",
+      "target": [
+        { "window": { "class": "Shell_TrayWnd" }, "automationId": "StartButton" },
+        { "window": { "class": "Shell_TrayWnd" }, "controlType": "button", "name": "^(시작|Start)$" }
+      ],
+      "done": {
+        "any": [
+          { "active": { "process": "StartMenuExperienceHost" } },
+          { "active": { "process": "SearchHost" } },
+          { "active": { "process": "SearchApp" } }
+        ]
+      }
+    },
+    {
+      "title": "‘터미널’ 검색해서 열기",
+      "body": "시작 메뉴가 열린 상태에서 그대로 **터미널**이라고 입력하세요. 검색창을 따로 누르지 않아도 돼요.\n검색 결과 맨 위에 **터미널**이 보이면 **Enter**를 누르세요.",
+      "tip": "터미널이 검색되지 않으면 **PowerShell**이라고 입력해도 돼요. 시작 메뉴가 닫혔다면 시작 단추를 다시 누르거나, 아래 버튼으로 바로 열 수 있어요.",
+      "open": "terminal",
+      "done": {
+        "any": [
+          { "active": { "process": "WindowsTerminal" } },
+          { "active": { "class": "ConsoleWindowClass" } }
+        ]
+      }
+    },
+    {
+      "title": "이게 터미널이에요",
+      "body": "방금 연 창이 **터미널**이에요. 마우스 대신 **글자로 컴퓨터에 일을 시키는 곳**이에요.\n- 깜빡이는 커서 뒤에 명령을 적고 **Enter**를 누르면 실행돼요.\n- 맨 앞의 `PS C:\\Users\\이름>`은 지금 있는 폴더를 알려 주는 표시예요.\n- 붙여 넣기는 **Ctrl+V** 또는 **마우스 오른쪽 클릭**이에요.",
+      "tip": "opencode나 Claude Code 같은 AI 코딩 도구는 모두 이 터미널 안에서 실행돼요.",
+      "target": [
+        { "window": { "process": "WindowsTerminal" } },
+        { "window": { "class": "ConsoleWindowClass" } }
+      ]
+    },
+    {
+      "title": "Node.js 설치하기",
+      "body": "opencode는 **Node.js**에 들어 있는 설치 도구(npm)로 설치해요. 먼저 Node.js를 설치할게요.\n아래 명령을 **복사**해서 터미널에 붙여 넣고 **Enter**를 누르세요. 약관 동의를 물으면 `Y`를 입력하고 Enter를 누르세요.\n설치가 끝나면 Edwin이 알아채고 다음 단계로 넘어가요.",
+      "tip": "관리자 권한을 묻는 창이 뜨면 **예**를 누르세요. 회사 PC에서 winget이 막혀 있다면 사내 소프트웨어 센터에서 Node.js LTS를 설치하세요.",
+      "code": "winget install OpenJS.NodeJS.LTS",
+      "target": [
+        { "window": { "process": "WindowsTerminal" } },
+        { "window": { "class": "ConsoleWindowClass" } }
+      ],
+      "done": { "onPath": "node" },
+      "skip": { "onPath": "node" }
+    },
+    {
+      "title": "opencode 설치하기",
+      "body": "이제 opencode를 설치해요. 아래 명령을 복사해 터미널에 붙여 넣고 **Enter**를 누르세요.\n- `npm`은 Node.js와 함께 설치된 프로그램 설치 도구예요.\n- `-g`는 어느 폴더에서든 쓸 수 있게 설치한다는 뜻이에요.",
+      "tip": "Node.js를 방금 설치했다면 지금 터미널은 아직 npm을 몰라요. **Ctrl+Shift+T**로 새 탭을 연 뒤 붙여 넣으세요. 오류가 나면 오류 문장을 복사해 Edwin에게 ‘이 에러 무슨 뜻이야?’라고 물어보세요.",
+      "code": "npm install -g opencode-ai",
+      "target": [
+        { "window": { "process": "WindowsTerminal" } },
+        { "window": { "class": "ConsoleWindowClass" } }
+      ],
+      "done": { "onPath": "opencode" },
+      "skip": { "onPath": "opencode" }
+    },
+    {
+      "title": "opencode 켜기",
+      "body": "준비가 끝났어요! 터미널에 `opencode`라고 입력하고 **Enter**를 누르세요.\n화면이 바뀌면서 opencode가 켜져요.",
+      "tip": "‘opencode은(는) 인식되지 않습니다’라고 나오면 **Ctrl+Shift+T**로 새 탭을 열고 다시 입력하세요.",
+      "code": "opencode",
+      "target": [
+        { "window": { "process": "WindowsTerminal" } },
+        { "window": { "class": "ConsoleWindowClass" } }
+      ],
+      "done": { "process": "opencode" }
+    },
+    {
+      "title": "opencode가 켜졌어요",
+      "body": "이제 아래 입력칸에 하고 싶은 일을 **한국어로** 적고 Enter를 누르면 돼요.\n- 처음이라면 `/connect`로 회사에서 안내한 AI 모델을 연결하세요.\n- 작업할 폴더에서 켜면 그 폴더의 파일을 다뤄요. `cd 폴더경로`로 이동한 뒤 `opencode`를 입력하세요.\n- 끝낼 때는 `/exit`를 입력하세요.\n다음부터는 **시작 → 터미널 → opencode** 세 단계면 돼요.",
+      "target": [
+        { "window": { "process": "WindowsTerminal" } },
+        { "window": { "class": "ConsoleWindowClass" } }
+      ]
+    }
+  ]
+}

@@ -839,7 +839,7 @@ function skillDetail(s, mode) {
       : mode === "picked"
         ? "입력한 요청이 이 스킬의 규칙에 맞습니다."
         : s.kind === "guide"
-          ? "실제 사이트 위에서 한 단계씩 안내합니다. Edwin이 대신 누르거나 입력하지 않습니다."
+          ? `${s.site === "Windows" ? "Windows 화면" : "실제 사이트"} 위에서 한 단계씩 안내합니다. Edwin이 대신 누르거나 입력하지 않습니다.`
           : "";
   const label = mode === "picked" ? "이 스킬로 실행" : s.kind === "guide" ? "가이드 시작" : s.kind === "task" ? "이 기능에 요청" : "이 스킬에 요청";
   // A guide runs without a request: its examples only show how to ask for it.

@@ -78,7 +78,7 @@ edwin:
 
 ### guide.json
 
-`kind: guide`일 때 단계 정의입니다. 형식은 README의 ‘단계별 가이드’ 절(`start`, `capture`, `steps`)과 같습니다. `id`, `title`, `summary`, `match`는 frontmatter의 `name`, `title`, `description`, `match`로 채우므로 적지 않습니다. `edwin.start`를 쓰면 `guide.json`의 `start`보다 우선합니다.
+`kind: guide`일 때 단계 정의입니다. 형식은 README의 ‘단계별 가이드’ 절(`start`, `capture`, `steps`)과 같습니다. `"surface": "desktop"`이면 웹 페이지 대신 Windows 화면에서 안내합니다(예: `crates/edwin-core/src/skill/builtin/opencode-start/guide.json`). 이때 `start`, `capture`, `page`, `goto`와 웹 조건(`url`, `exists`, `filled`, `checked`, `present`, `text`)은 오류이고, 웹 가이드에서 데스크톱 항목을 써도 오류입니다. 데스크톱 `target`에는 `window`가 필요하고(전체 화면을 뒤지지 않도록), `name`·`title` 정규식은 Rust 문법으로 검사합니다. `open`은 정해진 이름(`terminal`, `powershell`, `env-vars`, `system-properties`, `disk-management`, `device-manager`, `services`, `task-manager`, `explorer`, `control-panel`)이나 `ms-settings:페이지`만 받습니다. skill은 다른 프로그램을 실행할 수 없습니다. `id`, `title`, `summary`, `match`는 frontmatter의 `name`, `title`, `description`, `match`로 채우므로 적지 않습니다. `edwin.start`를 쓰면 `guide.json`의 `start`보다 우선합니다.
 
 `page`, 조건의 `url`, `capture`의 `url`은 JavaScript 정규식이며 불러올 때 문법을 검사합니다(전방·후방 탐색은 허용). 역참조(`\1`, `\k<name>`)와 `[^]`처럼 JavaScript에만 있는 문법은 나머지 부분만 검사하고 경고로 알립니다(브라우저에서 잘못된 식은 맞지 않는 것으로 처리). 아무 항목도 없는 조건(`{}`)은 오류입니다. `goto`에 넣는 캡처 값은 URL 인코딩되고, 결과 주소의 호스트가 `start`와 다르면 이동하지 않습니다.
 

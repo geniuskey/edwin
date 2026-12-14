@@ -11,7 +11,7 @@ use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// Receives every job change; the app forwards them to the UI.
@@ -19,6 +19,8 @@ pub trait EventSink: Send + Sync + 'static {
     fn job_updated(&self, job: &Job, previous: JobStatus);
     /// Finished jobs were dropped from the list (the oldest, past the limit).
     fn jobs_removed(&self, _ids: &[String]) {}
+    /// Show (Some) or remove (None) a desktop guide's overlay.
+    fn desktop_guide(&self, _view: Option<&DesktopGuideView>) {}
 }
 
 const MAX_KEPT_JOBS: usize = 30;
@@ -27,6 +29,8 @@ struct Entry {
     job: Job,
     cancel: CancellationToken,
     reply: Option<oneshot::Sender<Response>>,
+    /// Buttons pressed in a desktop guide's overlay.
+    guide_events: Option<mpsc::UnboundedSender<String>>,
 }
 
 struct Inner {
@@ -157,6 +161,7 @@ impl JobManager {
                     job: job.clone(),
                     cancel: cancel.clone(),
                     reply: None,
+                    guide_events: None,
                 },
             );
             // Forget the oldest finished jobs.
@@ -245,6 +250,23 @@ impl JobManager {
             .ok_or("이 작업은 지금 응답을 기다리지 않습니다")?;
         tx.send(response)
             .map_err(|_| "작업이 이미 끝났습니다".to_string())
+    }
+
+    /// A button pressed in a desktop guide's overlay: next, prev, open,
+    /// finish or close.
+    pub fn guide_event(&self, id: &str, event: &str) -> Result<(), String> {
+        let jobs = self
+            .inner
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tx = jobs
+            .iter()
+            .find(|e| e.job.id == id)
+            .and_then(|e| e.guide_events.as_ref())
+            .ok_or("진행 중인 가이드가 아닙니다")?;
+        tx.send(event.to_string())
+            .map_err(|_| "가이드가 이미 끝났습니다".to_string())
     }
 
     pub fn cancel(&self, id: &str) -> bool {
@@ -406,6 +428,24 @@ impl JobCtx {
             };
         });
         answer
+    }
+
+    /// Start receiving the overlay's button presses.
+    pub(crate) fn guide_events(&self) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut jobs = self
+            .inner
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = jobs.iter_mut().find(|e| e.job.id == self.id) {
+            e.guide_events = Some(tx);
+        }
+        rx
+    }
+
+    pub(crate) fn show_desktop_guide(&self, view: Option<&DesktopGuideView>) {
+        self.inner.sink.desktop_guide(view);
     }
 
     /// Fail early when the user cancelled.
@@ -592,9 +632,10 @@ async fn dispatch(jc: &JobCtx, request: &str, intent: Intent) -> JobResultT<Stri
 
 async fn run_skill(jc: &JobCtx, request: &str, skill: Skill) -> JobResultT<String> {
     match skill.guide {
-        Some(g) if skill.meta.kind == crate::skill::Kind::Guide => {
-            crate::guide_job::run(jc, g).await
-        }
+        Some(g) if skill.meta.kind == crate::skill::Kind::Guide => match g.surface {
+            crate::guide::Surface::Web => crate::guide_job::run(jc, g).await,
+            crate::guide::Surface::Desktop => crate::desktop_guide_job::run(jc, g).await,
+        },
         _ => crate::browser_job::run(jc, request, Some(&skill)).await,
     }
 }
@@ -675,6 +716,7 @@ mod tests {
                     job,
                     cancel: CancellationToken::new(),
                     reply: None,
+                    guide_events: None,
                 });
             }
         }

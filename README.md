@@ -51,10 +51,12 @@ Edwin이 할 수 있는 일을 처음부터 늘어놓지 않습니다. 빈 입�
 
 - 게임 튜토리얼처럼 실제 사이트 위에서 한 단계씩 안내합니다. Edwin 브라우저를 열고, 눌러야 할 곳을 노란 테두리로 강조하고, 말풍선으로 설명합니다. 사용자가 직접 해 보면 조건(주소 이동, 입력, 스위치 켜기, 문구 표시)을 확인해 다음 단계로 넘어가고, 설명만 있는 단계는 ‘다음’을 누릅니다. 말풍선은 머리글을 끌어 옮길 수 있습니다(두 번 누르면 제자리). 이전·건너뛰기·접기·끝내기를 할 수 있고, 다른 페이지에 있으면 ‘그 페이지로 이동’을 제안합니다.
 - Edwin은 클릭이나 입력을 대신하지 않습니다. 진행 상황은 입력창의 작업 단계 목록에도 표시됩니다.
-- 기본 가이드: 첫 웹페이지 만들어 보기(로그인 불필요), GitHub 저장소 만들기, GitHub Pages로 웹사이트 게시하기, GitHub Actions 첫 워크플로 만들기.
+- 기본 가이드: 첫 웹페이지 만들어 보기(로그인 불필요), GitHub 저장소 만들기, GitHub Pages로 웹사이트 게시하기, GitHub Actions 첫 워크플로 만들기, 터미널 열고 opencode 시작하기(Windows 화면 가이드).
+- **Windows 화면 가이드**(`"surface": "desktop"`): 브라우저 대신 Windows 화면 위에 같은 방식으로 안내합니다. 작업 표시줄의 시작 단추, 터미널 창 같은 대상을 UI Automation으로 찾아 노란 테두리로 강조하고, 말풍선은 포커스를 빼앗지 않고 대상 옆에 뜹니다. 단계 완료는 앞에 있는 창, 실행 중인 프로세스, 새 터미널에서 찾을 수 있는 명령(레지스트리의 PATH), 저장된 환경 변수, 파일로 확인합니다. ‘열어 주기’ 버튼은 정해진 프로그램(터미널, 환경 변수 창, 디스크 관리, 장치 관리자, 서비스, 작업 관리자, 탐색기, 제어판, `ms-settings:` 설정 페이지)만 엽니다. 시작 메뉴·검색 창이나 UAC 확인 창 위에는 그릴 수 없어 말풍선을 옆에 두고, 관리자 권한 창은 안쪽 컨트롤 대신 창 전체를 가리킵니다.
 - 가이드는 `kind: guide` 스킬입니다(아래 ‘스킬’). 단계는 스킬 폴더의 `guide.json`에 적습니다(`crates/edwin-core/src/skill/builtin/*/guide.json` 참고). 예전 방식대로 설정 폴더의 `guides` 폴더에 넣은 `*.json`(`id`, `title`, `summary`, `match` 포함)도 계속 읽습니다.
   - `guide.json`: `start`(첫 페이지), `capture`(페이지에서 읽어 `{이름}`으로 쓸 값: `selector`+`attr`, 또는 URL 정규식의 이름 있는 그룹), `steps`.
   - 단계: `title`, `body`(`**굵게**`, `` `코드` ``, `- ` 목록), `tip`, `code`(복사 버튼), `page`(진행할 URL 정규식), `goto`(이동할 주소), `target`(강조할 요소: `selector`와 `text`, 배열이면 차례로 시도), `done`·`skip`(조건: `url`, `exists`, `filled`, `checked`, `present`, `text`, `any`, `not`).
+  - 데스크톱 가이드(`"surface": "desktop"`, `start`·`capture`·`page`·`goto` 없음): `target`은 `window`(`process`, `class`, `title` 정규식)와 그 안의 컨트롤(`automationId`, `controlType`, `name` 정규식), `open`(열어 줄 프로그램 이름), 조건은 `active`(앞에 있는 창), `window`(보이는 창), `element`, `process`, `onPath`, `env`(`name`, `contains`), `file`, `any`, `not`.
 
 **스킬**: 사내 포털 조회 같은 작업을 코드 없이 추가합니다.
 
@@ -112,10 +114,12 @@ crates/edwin-core/   작업 엔진 (Tauri와 무관, 단독 테스트 가능)
   browser_job.rs     웹 작업 (LLM 에이전트 루프, 확인 게이트, 스킬 규칙)
   skill/             스킬: SKILL.md 읽기·검증, 폴더 우선순위, 규칙 선택, 내장 스킬(builtin/),
                      입력창 검색(search.rs: 점수, 초성, 사용 빈도)
-  guide/             단계별 가이드: 형식과 페이지 오버레이(overlay.js)
+  guide/             단계별 가이드: 형식과 페이지 오버레이(overlay.js),
+                     Windows 화면 확인(desktop.rs: 창, UI Automation, PATH, 환경 변수)
   guide_job.rs       가이드 진행 (단계 확인, 이동, 완료 판정)
-src-tauri/           트레이, 전역 단축키, 입력창, 알림, 명령
-ui/                  입력창 화면 (검색 목록과 상세, 작업, 설정)
+  desktop_guide_job.rs  Windows 화면 가이드 진행 (앱이 그리는 오버레이에 상태 전달)
+src-tauri/           트레이, 전역 단축키, 입력창, 알림, 명령, 화면 가이드 오버레이(overlay.rs)
+ui/                  입력창 화면 (검색 목록과 상세, 작업, 설정), 화면 가이드 말풍선(guide.*)
 ```
 
 작업은 백엔드가 소유하고, 화면은 `job-updated` 이벤트로 받은 상태를 그리기만 합니다. 그래서 창을 닫아도 작업이 이어지고, 다시 열면 같은 상태를 보여 줍니다.

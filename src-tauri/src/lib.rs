@@ -1,10 +1,12 @@
 //! Edwin desktop shell: tray icon, global shortcut, launcher window and the
 //! commands the UI calls. The work itself lives in `edwin-core`.
 
+mod overlay;
+
 use edwin_core::CancellationToken;
 use edwin_core::context::TokenSource;
 use edwin_core::launcher::{OpenWith, RepoHit, RepoIndex, UsageLog};
-use edwin_core::model::{Job, JobStatus, Response};
+use edwin_core::model::{DesktopGuideView, Job, JobStatus, Response};
 use edwin_core::settings::{KeyringStore, Secret, Settings};
 use edwin_core::skill::search::{Scope, SkillHit, SkillIndex};
 use edwin_core::{Context, EventSink, JobManager};
@@ -50,6 +52,10 @@ fn launcher_visible(app: &AppHandle) -> bool {
 }
 
 impl EventSink for TauriSink {
+    fn desktop_guide(&self, view: Option<&DesktopGuideView>) {
+        overlay::update(&self.app, view);
+    }
+
     fn jobs_removed(&self, ids: &[String]) {
         let _ = self.app.emit("jobs-removed", ids);
     }
@@ -813,6 +819,7 @@ pub fn run() {
                 repos: RepoIndex::new(usage.clone()),
                 skills: SkillIndex::new(usage),
             });
+            app.manage(Mutex::new(overlay::Overlay::default()));
             refresh_repos(&handle, std::time::Duration::ZERO);
 
             build_tray(&handle)?;
@@ -833,7 +840,7 @@ pub fn run() {
             Ok(())
         })
         .on_page_load(|webview, payload| {
-            if payload.event() == PageLoadEvent::Finished {
+            if payload.event() == PageLoadEvent::Finished && webview.label() == "main" {
                 let app = webview.app_handle();
                 if app
                     .state::<AppState>()
@@ -846,10 +853,16 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                // Closing only hides: jobs keep running in the tray.
+                // Closing only hides: jobs keep running in the tray, overlays are reused.
                 api.prevent_close();
                 let _ = window.hide();
             }
+            // Moved onto a monitor with another scale: size and place again.
+            WindowEvent::ScaleFactorChanged { .. } if window.label() != "main" => {
+                overlay::relayout(window.app_handle());
+            }
+            // The guide overlays never take part in the launcher's focus logic.
+            _ if window.label() != "main" => {}
             WindowEvent::Focused(true) => {
                 let app = window.app_handle();
                 app.state::<AppState>()
@@ -895,7 +908,13 @@ pub fn run() {
             pick_folder,
             open_url,
             open_path,
-            quit
+            quit,
+            overlay::desktop_guide_view,
+            overlay::desktop_guide_event,
+            overlay::desktop_guide_fit,
+            overlay::desktop_guide_move,
+            overlay::desktop_guide_copy,
+            overlay::desktop_guide_refocus
         ])
         .run(tauri::generate_context!())
         .expect("Edwin을 시작할 수 없습니다");
