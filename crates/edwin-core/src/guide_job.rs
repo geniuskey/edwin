@@ -20,6 +20,22 @@ fn step_id(i: usize) -> String {
     format!("guide-{i}")
 }
 
+/// Leave the sign-in form and identity provider to the user. The login
+/// step needs the signed-in GitHub page, not the intermediate redirects.
+fn github_sign_in(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match url.host_str() {
+        Some("accounts.google.com" | "appleid.apple.com" | "account.apple.com") => true,
+        Some("github.com") => matches!(
+            url.path_segments().and_then(|mut parts| parts.next()),
+            Some("login" | "session" | "sessions" | "signup")
+        ),
+        _ => false,
+    }
+}
+
 /// Replace `{name}` with captured values, percent-encoded; None while one
 /// is missing.
 fn fill(template: &str, vars: &Map<String, Value>) -> Option<String> {
@@ -156,6 +172,13 @@ async fn tour(
             .await?;
         }
 
+        // follow_visible_tab refreshed the URL. Wait without putting a
+        // bubble over the sign-in buttons or inspecting the form.
+        if guide.site == "github.com" && github_sign_in(&browser.current_url()) {
+            or_cancel(jc, tokio::time::sleep(TICK)).await?;
+            continue;
+        }
+
         let celebrating = celebrate_until.is_some();
         let tick = json!({"key": key, "idx": idx, "vars": vars, "celebrate": celebrating});
         let expr =
@@ -289,6 +312,27 @@ async fn or_cancel<T>(jc: &JobCtx, f: impl Future<Output = T>) -> JobResultT<T> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_github_sign_in_pages_alone_until_return() {
+        for url in [
+            "https://github.com/login?return_to=%2Fnew",
+            "https://github.com/sessions/social/google/initiate",
+            "https://accounts.google.com/v3/signin/identifier",
+            "https://github.com/sessions/two-factor/app",
+        ] {
+            assert!(github_sign_in(url), "{url}");
+        }
+        for url in [
+            "https://github.com/",
+            "https://github.com/new",
+            "https://github.com/octocat/login",
+            "https://github.com/octocat/site/settings/pages",
+            "https://octocat.github.io/login",
+        ] {
+            assert!(!github_sign_in(url), "{url}");
+        }
+    }
 
     #[test]
     fn fills_templates() {

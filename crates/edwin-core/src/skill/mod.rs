@@ -46,6 +46,8 @@ const BUILT_IN: &[(&str, &str, Option<&str>)] = &[
     built_in!(guide "github-pages"),
     built_in!(guide "github-actions"),
     built_in!(guide "first-web-page"),
+    // Rules are tried in reverse, so the combined guide wins over either part.
+    built_in!(guide "github-new-repo-pages"),
     built_in!(guide "opencode-start"),
     built_in!(guide "claude-settings"),
     built_in!(agent "tech-terms"),
@@ -732,6 +734,21 @@ references/rooms.md를 읽는다.
         );
         assert_eq!(pick("GitHub Pages 설정 안내해줘"), Some("github-pages"));
         assert_eq!(
+            pick(
+                "github.com 에서 새로운 repo 만들어서 github pages 배포하는 것을 가이드하는 시나리오를 만들어줘"
+            ),
+            Some("github-new-repo-pages")
+        );
+        assert_eq!(
+            pick("저장소를 생성하고 HTML을 GitHub Pages에 올리는 방법"),
+            Some("github-new-repo-pages")
+        );
+        assert_eq!(
+            pick("기존 저장소에서 GitHub Pages 만드는 법"),
+            Some("github-pages")
+        );
+        assert_eq!(pick("새 repo 만들고 GitHub Pages에 배포해줘"), None);
+        assert_eq!(
             pick("Actions 실행 내역 보는 법 알려줘"),
             Some("github-actions")
         );
@@ -792,6 +809,7 @@ references/rooms.md를 읽는다.
             [
                 "github-new-repo",
                 "first-web-page",
+                "github-new-repo-pages",
                 "opencode-start",
                 "claude-settings",
                 "tech-terms",

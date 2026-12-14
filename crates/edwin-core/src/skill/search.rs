@@ -610,7 +610,7 @@ mod tests {
             assert_eq!(names(&find(q))[0], "github-new-repo", "{q}");
         }
         let r = find("ㅈㅈㅅ");
-        assert_eq!(names(&r), ["github-new-repo"]);
+        assert_eq!(names(&r), ["github-new-repo", "github-new-repo-pages"]);
         assert_eq!(r.hits[0].highlight, [7, 8, 9]);
         // The IME joins ㄱ and ㅅ: "환경 셋업", "게시하기"; not "약속" in a description.
         assert_eq!(names(&find("ㄳ")), [intent::DEV_SETUP, "github-pages"]);
@@ -634,6 +634,7 @@ mod tests {
                 intent::ACTIONS_FAILURES,
                 "github-actions",
                 "github-new-repo",
+                "github-new-repo-pages",
                 "github-pages"
             ]
         );
@@ -662,8 +663,12 @@ mod tests {
         // The whole query in the title.
         assert_eq!(names(&find("github pages"))[0], "github-pages");
         assert_eq!(names(&find("pages"))[0], "github-pages");
-        assert_eq!(r.total, TASKS.len() + 8);
-        assert_eq!(r.matches, 4);
+        assert_eq!(
+            names(&find("저장소 pages 배포"))[0],
+            "github-new-repo-pages"
+        );
+        assert_eq!(r.total, TASKS.len() + 9);
+        assert_eq!(r.matches, 5);
     }
 
     #[test]
@@ -708,6 +713,7 @@ mod tests {
                 TASK_CATEGORY,
                 TASK_CATEGORY,
                 "AI 코딩 도구",
+                "GitHub",
                 "GitHub",
                 "GitHub",
                 "GitHub",
