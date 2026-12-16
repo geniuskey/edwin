@@ -2,6 +2,7 @@
 //! commands the UI calls. The work itself lives in `edwin-core`.
 
 mod overlay;
+mod update;
 
 use edwin_core::CancellationToken;
 use edwin_core::context::TokenSource;
@@ -30,6 +31,7 @@ const TRAY_ID: &str = "edwin-tray";
 const AUTOSTART_ARG: &str = "--autostart";
 
 struct AppState {
+    updates: update::Updates,
     jobs: JobManager,
     recorder: Mutex<Option<CancellationToken>>,
     /// Keep the launcher open while a native dialog has focus.
@@ -307,6 +309,7 @@ async fn submit_request(
     text: String,
     skill: Option<String>,
 ) -> Result<String, String> {
+    let _idle = state.updates.allow_work()?;
     let Some(name) = skill.filter(|s| !s.trim().is_empty()) else {
         if text.trim().is_empty() {
             return Err("요청을 입력하세요".into());
@@ -350,6 +353,7 @@ async fn record_guide(
     state: tauri::State<'_, AppState>,
     start: String,
 ) -> Result<edwin_core::browser::recorder::Recording, String> {
+    let _idle = state.updates.allow_work()?;
     state.jobs.context().require(Feature::Recorder)?;
     recording::start_url(&start)?;
     let stop = CancellationToken::new();
@@ -396,6 +400,7 @@ fn save_recording(
 
 #[tauri::command]
 async fn start_guide(state: tauri::State<'_, AppState>, id: String) -> Result<String, String> {
+    let _idle = state.updates.allow_work()?;
     let job = state.jobs.submit_guide(&id)?;
     state.skills.record(&id);
     Ok(job)
@@ -429,6 +434,7 @@ fn clear_finished(app: AppHandle, state: tauri::State<'_, AppState>) {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsView {
+    updates_enabled: bool,
     edition: Option<Edition>,
     preview: bool,
     settings: Settings,
@@ -449,6 +455,7 @@ struct SettingsView {
 fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsView {
     let ctx = state.jobs.context();
     SettingsView {
+        updates_enabled: state.updates.enabled,
         edition: ctx.edition().cloned(),
         preview: ctx.is_preview(),
         settings: ctx.settings(),
@@ -659,6 +666,7 @@ async fn llm_models(
 /// Open Edwin's own browser window, e.g. to sign in to sites before a web task.
 #[tauri::command]
 async fn open_browser(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let _idle = state.updates.allow_work()?;
     let ctx = state.jobs.context().clone();
     ctx.require(Feature::Browser)?;
     match ctx.browser.show(&ctx.settings().browser).await {
@@ -671,6 +679,7 @@ async fn open_browser(state: tauri::State<'_, AppState>) -> Result<String, Strin
 /// Start the browser in the background while the user types a request.
 #[tauri::command]
 async fn warm_browser(state: tauri::State<'_, AppState>) -> Result<(), ()> {
+    let _idle = state.updates.allow_work().map_err(|_| ())?;
     let ctx = state.jobs.context().clone();
     if !ctx.enabled(Feature::Browser) {
         return Ok(());
@@ -888,6 +897,9 @@ fn launch(mode: Launch) {
     let mut context = tauri::generate_context!();
     let mut builder = tauri::Builder::default();
     let preview = matches!(mode, Launch::Preview { .. });
+    // Organizational editions must never query or install the public build.
+    let updates_enabled = cfg!(all(windows, target_arch = "x86_64", not(debug_assertions)))
+        && matches!(mode, Launch::Installed(None));
     if let Launch::Preview { bundle, identifier } = &mode {
         // Tauri also uses this identifier for WebView2's user data directory.
         context.config_mut().identifier.clone_from(identifier);
@@ -906,6 +918,9 @@ fn launch(mode: Launch) {
                 Some(vec![AUTOSTART_ARG]),
             ))
             .plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    }
+    if updates_enabled {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
     builder
         .plugin(tauri_plugin_notification::init())
@@ -981,6 +996,7 @@ fn launch(mode: Launch) {
             );
             let usage = UsageLog::new(Some(config_dir.join("launcher-usage.json")));
             app.manage(AppState {
+                updates: update::Updates::new(updates_enabled),
                 jobs,
                 recorder: Mutex::new(None),
                 pinned: AtomicBool::new(false),
@@ -1066,6 +1082,8 @@ fn launch(mode: Launch) {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            update::check_update,
+            update::install_update,
             submit_request,
             launcher_search,
             launcher_open,

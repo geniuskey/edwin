@@ -1112,14 +1112,14 @@ let fitted = 0;
 function fit() {
   const main = getComputedStyle($("#main"));
   const shown = [resultsEl, jobsEl, $("#settings"), $("#recorder")].find((el) => !el.hidden);
-  const chrome = $("#employee-preview").offsetHeight + $(".bar").offsetHeight + $(".footer").offsetHeight + parseFloat(main.paddingTop) + parseFloat(main.paddingBottom) + 2;
+  const chrome = $("#employee-preview").offsetHeight + $("#update-notice").offsetHeight + $(".bar").offsetHeight + $(".footer").offsetHeight + parseFloat(main.paddingTop) + parseFloat(main.paddingBottom) + 2;
   const height = Math.min(MAX_HEIGHT, Math.ceil(chrome + (shown?.offsetHeight ?? 0)));
   if (height === fitted) return;
   fitted = height;
   invoke("fit_window", { height }).catch(() => {});
 }
 const fitObserver = new ResizeObserver(fit);
-for (const el of [resultsEl, jobsEl, $("#settings"), $("#recorder")]) fitObserver.observe(el);
+for (const el of [resultsEl, jobsEl, $("#settings"), $("#recorder"), $("#update-notice")]) fitObserver.observe(el);
 
 // ---- settings -------------------------------------------------------------
 
@@ -1138,6 +1138,7 @@ async function showSettings() {
   $("#hotkey-state").textContent = v.activeHotkey ? `사용 중: ${v.activeHotkey}` : "등록되지 않음";
   $("#hide-on-blur").checked = v.settings.hideOnBlur;
   $("#autostart").checked = v.autostart;
+  $("#auto-update").checked = v.settings.autoUpdate;
   $("#scan-roots").value = v.settings.scanRoots.join("\n");
   $("#skill-dirs").value = v.settings.skillDirs.join("\n");
   $("#disabled-skills").value = v.settings.disabledSkills.join("\n");
@@ -1265,6 +1266,7 @@ $("#settings-save").addEventListener("click", async () => {
     ...state.settings,
     hotkey: $("#hotkey").value.trim() || "Ctrl+Alt+Space",
     hideOnBlur: $("#hide-on-blur").checked,
+    autoUpdate: $("#auto-update").checked,
     scanRoots: $("#scan-roots").value.split("\n").map((s) => s.trim()).filter(Boolean),
     skillDirs: $("#skill-dirs").value.split("\n").map((s) => s.trim()).filter(Boolean),
     disabledSkills: $("#disabled-skills").value.split("\n").map((s) => s.trim()).filter(Boolean),
@@ -1275,6 +1277,7 @@ $("#settings-save").addEventListener("click", async () => {
   };
   try {
     const warning = await invoke("save_settings", { settings });
+    state.autoUpdate = settings.autoUpdate;
     if (!state.preview) await invoke("set_autostart", { enabled: $("#autostart").checked });
     showSettings();
     refreshSkills();
@@ -1455,6 +1458,7 @@ function configureEdition(edition) {
 (async () => {
   const v = await invoke("get_settings");
   configureEdition(v.edition);
+  if (v.updatesEnabled) initUpdates(v.settings.autoUpdate);
   state.preview = v.preview;
   if (v.preview) {
     $("#employee-preview").hidden = false;

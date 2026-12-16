@@ -2,6 +2,12 @@
 
 Edwin은 Windows 어디에서든 단축키로 불러, 자연어로 웹 작업과 개인 PC 개발환경 셋업을 맡기는 데스크톱 앱입니다. Rust와 Tauri 2로 만들었습니다.
 
+[Windows x64 설치 파일 다운로드](https://github.com/geniuskey/edwin/releases/latest/download/Edwin_x64-setup.exe) · [릴리스 기록](https://github.com/geniuskey/edwin/releases)
+
+일반판은 시작 8초 뒤와 이후 12시간마다 새 버전을 확인합니다. 새 버전이 있으면 입력창에서 **업데이트 후 재시작** 또는 **나중에**를 선택하세요. 설치 전 파일의 서명과 버전을 확인합니다. 진행 중인 작업과 녹화를 마치고 초안을 저장한 뒤 업데이트하세요. 설정 하단에서 **업데이트 확인**을 누르거나 **새 버전 자동 확인**을 끄고 설정을 저장할 수 있습니다.
+
+업데이트 기능이 없는 이전 빌드는 위 설치 파일로 한 번 설치하세요. 조직별 배포판과 직원 체험 화면은 공개 업데이트를 조회하지 않습니다.
+
 ## 쓰는 법
 
 1. Edwin은 시스템 트레이에서 대기합니다. **Ctrl+Alt+Space**(설정에서 변경 가능)를 누르면 지금 쓰는 앱 위에 입력창이 열립니다.
@@ -101,6 +107,14 @@ pnpm edition verify platform  # 선택 사항. 7-Zip 필요
 ```
 
 사용자에게는 `dist/Edwin-platform-1.0.0-Setup.exe` 하나를 전달합니다. [플랫폼개발팀](editions/platform/edition.yaml)과 [품질검증팀](editions/qa/edition.yaml)은 같은 [전사 공통 구성](editions/company/edition.yaml)을 상속합니다.
+
+## 일반판 릴리스
+
+`package.json`, `Cargo.toml`의 워크스페이스 버전, `src-tauri/tauri.conf.json`의 버전을 함께 올립니다. `cargo check --workspace`로 `Cargo.lock`을 갱신하고 `node scripts/release.mjs version`으로 일치 여부를 확인합니다. 버전은 `0.1.0` 형식으로 지정합니다.
+
+`main`에 푸시하면 [Windows 워크플로](.github/workflows/windows.yml)가 새 버전인지 검사합니다. 기존 최신 태그보다 높은 버전이면 테스트와 빌드 성공 후 해당 커밋에 태그를 만들고 일반판 설치 파일, 서명 파일과 `latest.json`을 함께 게시합니다. 태그는 미리 만들지 마세요. Actions에서 수동 실행하면 릴리스 없이 테스트용 설치 파일만 보관합니다.
+
+서명에 쓰는 `TAURI_SIGNING_PRIVATE_KEY`와 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`는 GitHub Actions의 저장소 비밀값으로 관리합니다. 개인 키와 암호는 별도로 안전하게 백업하세요. 기존 앱이 새 버전을 검증하려면 같은 키가 필요합니다. 이 서명은 Windows Authenticode 코드 서명과 별개입니다.
 
 ## 빌드
 

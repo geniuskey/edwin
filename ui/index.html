@@ -30,6 +30,11 @@
         />
         <button id="toggle-settings" class="icon-btn" title="설정" aria-label="설정">⚙</button>
       </header>
+      <section id="update-notice" class="row" hidden aria-live="polite">
+        <span id="update-text"></span>
+        <button id="update-later" class="btn small ghost">나중에</button>
+        <button id="update-now" class="btn small primary">업데이트 후 재시작</button>
+      </section>
 
       <main id="main">
         <section id="results" class="results" hidden>
@@ -200,6 +205,15 @@
 
           <div class="about">
             <p>Edwin <span id="version"></span> — 단축키로 불러 자연어로 맡기는 작업 도우미</p>
+            <div id="updates" hidden>
+              <label><input type="checkbox" id="auto-update" /> 새 버전 자동 확인</label>
+              <div class="row">
+                <button id="update-check" class="btn small">업데이트 확인</button>
+                <button id="update-install" class="btn small primary" hidden>업데이트 후 재시작</button>
+                <a href="#" data-url="https://github.com/geniuskey/edwin/releases/latest">릴리스 보기</a>
+              </div>
+              <p id="update-status" role="status"></p>
+            </div>
             <p>© 2026 <a href="#" data-url="https://euiyun.com">Euiyun Lab</a></p>
             <button id="quit" class="btn ghost small">Edwin 종료</button>
           </div>
@@ -213,6 +227,7 @@
         <button id="clear-finished" class="link" hidden>끝난 작업 지우기</button>
       </footer>
     </div>
+    <script src="update.js"></script>
     <script src="app.js"></script>
     <script src="recorder.js"></script>
   </body>

@@ -6,6 +6,14 @@
   "build": {
     "frontendDist": "../ui"
   },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/geniuskey/edwin/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIzQkRENUMyOUM4N0NBRjQKUldUMHlvZWN3dFc5cyt6OGdjeWdGc3dPR3NnbG5kbktuVHN0b2VtUFdwd0VBSE51Zkt1QkVQRnkK",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
+  },
   "app": {
     "withGlobalTauri": true,
     "windows": [

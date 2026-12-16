@@ -1,0 +1,114 @@
+name: Windows
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: plan
+        run: |
+          version=$(node scripts/release.mjs version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          release=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == geniuskey/edwin ]]; then
+            tags=$(git ls-remote --tags --refs origin 'v*')
+            latest=$(awk -F/ '$3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ {print $3}' <<< "$tags" | sort -V | tail -1)
+            if [[ "$latest" != "v$version" ]]; then
+              if [[ -n "$latest" && "$(printf '%s\n' "$latest" "v$version" | sort -V | tail -1)" != "v$version" ]]; then
+                echo "::error::The version is older than $latest"
+                exit 1
+              fi
+              release=true
+            fi
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: plan
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: 24 }
+      - run: rustup toolchain install stable --profile minimal -c clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { key: tests }
+      - run: node --test tests/update.test.mjs
+      - run: cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
+      - run: cargo test --workspace --locked
+
+  installer:
+    needs: plan
+    if: needs.plan.outputs.release == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: 24 }
+      - run: npm install -g pnpm@10.24.0
+      - run: pnpm install --frozen-lockfile
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { key: release }
+      - run: pnpm tauri build --bundles nsis -- --locked
+      - name: Package only the public installer
+        run: |
+          New-Item -ItemType Directory packages | Out-Null
+          Copy-Item -LiteralPath "target/release/bundle/nsis/Edwin_$($env:VERSION)_x64-setup.exe" -Destination packages/Edwin_x64-setup.exe
+      - name: Sign the installer and its version
+        if: needs.plan.outputs.release == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri signer sign --app-version $env:VERSION packages/Edwin_x64-setup.exe
+      - if: needs.plan.outputs.release == 'true'
+        run: node scripts/release.mjs manifest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: edwin-windows-x64
+          path: packages/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: [plan, check, installer]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: edwin-windows-x64
+          path: packages
+      - run: node scripts/release.mjs verify
+      - name: Publish verified Windows release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.plan.outputs.version }}
+        run: |
+          gh release create "$TAG" packages/Edwin_x64-setup.exe packages/Edwin_x64-setup.exe.sig packages/latest.json \
+            --target "$GITHUB_SHA" --title "Edwin $TAG" --generate-notes \
+            --notes "Windows 10/11 (x64)용 일반판입니다. **Edwin_x64-setup.exe**를 내려받아 설치하세요. 나머지 두 파일은 앱이 업데이트를 확인하고 서명을 검증할 때 사용합니다."

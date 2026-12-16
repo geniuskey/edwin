@@ -178,6 +178,10 @@ input:focus, textarea:focus { outline: 1px solid var(--accent); border-color: va
 .settings .actions { display: flex; gap: 8px; align-items: center; margin-top: 16px; }
 .about { margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
 .about p { margin: 2px 0; }
+#updates { display: grid; gap: 6px; margin: 10px 0; }
+#update-notice { padding: 8px 14px; background: var(--panel-2); font-size: 13px; border-bottom: 1px solid var(--line); }
+#update-text { flex: 1; overflow-wrap: anywhere; }
+#update-status { overflow-wrap: anywhere; }
 .error { color: var(--bad); }
 
 .rec-head { margin-bottom: 16px; }

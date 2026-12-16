@@ -20,6 +20,8 @@ pub struct Settings {
     pub llm: LlmSettings,
     /// Hide the launcher when it loses focus.
     pub hide_on_blur: bool,
+    /// Check the public Windows release channel for new versions.
+    pub auto_update: bool,
     /// Browser for web tasks: "auto", "edge", "chrome" or a path to the executable.
     pub browser: String,
     /// Shared skill folders (a team share, a synced repository), in order.
@@ -37,6 +39,7 @@ impl Default for Settings {
             use_llm: true,
             llm: LlmSettings::default(),
             hide_on_blur: true,
+            auto_update: true,
             browser: "auto".into(),
             skill_dirs: vec![],
             disabled_skills: vec![],
