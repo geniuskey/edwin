@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod employee;
+
 use edwin_builder::{build, installer, verify, workspace as ws};
 use serde_json::Value;
 use std::{path::PathBuf, sync::Mutex};
@@ -129,6 +131,9 @@ fn produce(
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(employee::ARG.as_ref()) {
+        return employee::run_child();
+    }
     // Find the toolchain relative to the builder, never in the selected content folder.
     let exe = std::env::current_exe().expect("빌더 경로");
     let repo = exe.ancestors().find(|dir| {
@@ -141,6 +146,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(employee::Preview::default())
         .manage(Studio {
             root: Mutex::new(root),
             building: Mutex::new(()),
@@ -151,10 +157,19 @@ fn main() {
             create_edition,
             save_edition,
             preview,
+            employee::start_employee,
+            employee::employee_status,
+            employee::show_employee,
+            employee::stop_employee,
             import_skill,
             open_folder,
             produce
         ])
-        .run(tauri::generate_context!())
-        .expect("Edwin Builder를 시작할 수 없습니다");
+        .build(tauri::generate_context!())
+        .expect("Edwin Builder를 시작할 수 없습니다")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                employee::shutdown(app);
+            }
+        });
 }

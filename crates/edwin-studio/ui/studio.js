@@ -4,6 +4,7 @@ const $ = (q) => document.querySelector(q);
 const all = (q) => [...document.querySelectorAll(q)];
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (x) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[x]);
 const icons = {
+  play:"M6 4v16l13-8z",
   plus:"M12 5v14M5 12h14", refresh:"M20 11a8 8 0 1 0-2 6M20 4v7h-7",
   drive:"M4 4h16l2 10v5H2v-5zM2 14h20M6 16.5h1",
   swap:"m8 9 4-4 4 4m-8 6 4 4 4-4",
@@ -149,6 +150,7 @@ function summary(){
   $("#dirty").hidden=!dirty();
   $("#preview").disabled=$("#build").disabled=!state.preview;
   $("#verify").disabled=!state.preview?.exists;
+  employeeButton();
   const c=state.config,p=state.preview;
   $("h1").textContent=c.name||state.id;
   $("#crumb").textContent=[...(c.extends||[]),state.id].join("  /  ");
@@ -272,6 +274,44 @@ action("#choose",()=>$("#root").click());
 const output=()=>invoke("open_folder",{id:null});
 action("#output",output);
 action("#location",()=>invoke("open_folder",{id:state.id}));
+function employeeButton(){
+  const btn=$("#employee-start");
+  btn.disabled=!state.preview||state.launching||!!state.employee;
+  btn.title=state.employee?"왼쪽에서 체험을 종료한 뒤 현재 구성으로 다시 실행하세요."
+    :"저장하지 않은 편집 내용도 포함해 별도 환경에서 실행합니다.";
+}
+async function employeeStatus(){
+  const session=await invoke("employee_status");
+  state.employee=session;
+  $("#employee-session").hidden=!session;
+  if(session){
+    const [name,running]=session;
+    $("#employee-state").textContent=running?"직원 화면 체험 중":"체험 종료 중…";
+    $("#employee-name").textContent=$("#employee-name").title=name;
+    $("#employee-show").disabled=$("#employee-stop").disabled=!running;
+  }
+  employeeButton();
+}
+action("#employee-start",async()=>{
+  if(!state.preview||state.launching||state.employee)return;
+  state.launching=true;
+  employeeButton();
+  try{
+    await invoke("start_employee",{id:state.id,config:state.config});
+  }finally{
+    state.launching=false;
+    await employeeStatus();
+  }
+});
+action("#employee-show",()=>invoke("show_employee"));
+action("#employee-stop",async()=>{
+  await invoke("stop_employee");
+  await employeeStatus();
+});
+window.__TAURI__.event.listen("employee-ended",async e=>{
+  await employeeStatus();
+  if(e.payload)notify(e.payload,true);
+}).then(employeeStatus).catch(e=>notify(e,true));
 action("#new",async()=>{
   if(!await leave())return;
   const fields=await ask("새 배포판",`<div class="fields">

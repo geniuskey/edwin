@@ -1112,7 +1112,7 @@ let fitted = 0;
 function fit() {
   const main = getComputedStyle($("#main"));
   const shown = [resultsEl, jobsEl, $("#settings"), $("#recorder")].find((el) => !el.hidden);
-  const chrome = $(".bar").offsetHeight + $(".footer").offsetHeight + parseFloat(main.paddingTop) + parseFloat(main.paddingBottom) + 2;
+  const chrome = $("#employee-preview").offsetHeight + $(".bar").offsetHeight + $(".footer").offsetHeight + parseFloat(main.paddingTop) + parseFloat(main.paddingBottom) + 2;
   const height = Math.min(MAX_HEIGHT, Math.ceil(chrome + (shown?.offsetHeight ?? 0)));
   if (height === fitted) return;
   fitted = height;
@@ -1275,7 +1275,7 @@ $("#settings-save").addEventListener("click", async () => {
   };
   try {
     const warning = await invoke("save_settings", { settings });
-    await invoke("set_autostart", { enabled: $("#autostart").checked });
+    if (!state.preview) await invoke("set_autostart", { enabled: $("#autostart").checked });
     showSettings();
     refreshSkills();
     $("#settings-msg").textContent = warning ? `저장했습니다. ${warning}` : "저장했습니다";
@@ -1455,6 +1455,19 @@ function configureEdition(edition) {
 (async () => {
   const v = await invoke("get_settings");
   configureEdition(v.edition);
+  state.preview = v.preview;
+  if (v.preview) {
+    $("#employee-preview").hidden = false;
+    $("#preview-name").textContent = v.edition.name;
+    $("#preview-quit").onclick = () => invoke("quit");
+    $("#hotkey").closest(".field").hidden = true;
+    $("#autostart").closest(".field").hidden = true;
+    $("#gh-token").closest(".field").querySelector(".hint").textContent =
+      "체험 중 직접 연결한 토큰만 사용하며 종료하면 지워집니다.";
+    $("#llm-headers").nextElementSibling.textContent =
+      "체험 중에는 환경 변수를 불러오지 않습니다. API 키와 설정은 체험을 종료하면 지워집니다.";
+    COMMANDS[0].sub = v.edition.name + " · 체험용 임시 설정";
+  }
   input.placeholder = PLACEHOLDER;
   input.focus();
   await reload();

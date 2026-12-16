@@ -97,6 +97,9 @@ fn refresh_tray(app: &AppHandle) {
     };
     let n = state.jobs.active_count();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        if state.jobs.context().is_preview() {
+            return;
+        }
         let hotkey = state.hotkey.lock().unwrap().clone().unwrap_or_default();
         let tip = if n > 0 {
             format!("Edwin — 진행 중인 작업 {n}개")
@@ -427,6 +430,7 @@ fn clear_finished(app: AppHandle, state: tauri::State<'_, AppState>) {
 #[serde(rename_all = "camelCase")]
 struct SettingsView {
     edition: Option<Edition>,
+    preview: bool,
     settings: Settings,
     active_hotkey: Option<String>,
     llm_key_stored: bool,
@@ -446,6 +450,7 @@ fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsVi
     let ctx = state.jobs.context();
     SettingsView {
         edition: ctx.edition().cloned(),
+        preview: ctx.is_preview(),
         settings: ctx.settings(),
         active_hotkey: state.hotkey.lock().unwrap().clone(),
         llm_key_stored: ctx.secrets.get(Secret::LlmApiKey).is_some(),
@@ -457,12 +462,15 @@ fn get_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> SettingsVi
             .map(|p| p.display().to_string()),
         browser_profile: ctx.browser.profile.display().to_string(),
         version: app.package_info().version.to_string(),
-        autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        autostart: !ctx.is_preview() && app.autolaunch().is_enabled().unwrap_or(false),
     }
 }
 
 #[tauri::command]
 fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    if app.state::<AppState>().jobs.context().is_preview() {
+        return Err("직원 화면에서는 자동 시작을 설정할 수 없습니다".into());
+    }
     let al = app.autolaunch();
     if enabled { al.enable() } else { al.disable() }
         .map_err(|e| format!("자동 시작을 바꿀 수 없습니다: {e}"))
@@ -503,7 +511,10 @@ fn save_settings(
     let roots_changed = previous.scan_roots != settings.scan_roots;
     let mut settings = settings;
     let mut warning = None;
-    if hotkey_changed && let Err(e) = register_hotkey(&app, &settings.hotkey) {
+    if !state.jobs.context().is_preview()
+        && hotkey_changed
+        && let Err(e) = register_hotkey(&app, &settings.hotkey)
+    {
         // Keep the shortcut that works, so the next start registers it too.
         if let Some(active) = state.hotkey.lock().unwrap().clone() {
             settings.hotkey = active;
@@ -793,7 +804,21 @@ fn quit_app(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         stop_recording(app.state::<AppState>());
-        let ctx = app.state::<AppState>().jobs.context().clone();
+        let state = app.state::<AppState>();
+        let ctx = state.jobs.context();
+        if ctx.is_preview() {
+            for job in state.jobs.list() {
+                state.jobs.cancel(&job.id);
+            }
+            // Give cancelled jobs and browser startup time to release the
+            // profile before the Builder removes the temporary directory.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(18), async {
+                while state.jobs.active_count() > 0 || ctx.browser.try_acquire().is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+        }
         ctx.browser.shutdown().await;
         app.exit(0);
     });
@@ -831,81 +856,125 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    #[cfg(edwin_edition)]
+    let bundle = Some(
+        serde_json::from_str::<Bundle>(include_str!(env!("EDWIN_EDITION_FILE")))
+            .expect("배포판 설정"),
+    );
+    #[cfg(not(edwin_edition))]
+    let bundle: Option<Bundle> = None;
+    launch(Launch::Installed(bundle));
+}
+
+enum Launch {
+    Installed(Option<Bundle>),
+    Preview { bundle: Bundle, identifier: String },
+}
+
+pub const PREVIEW_PREFIX: &str = "com.euiyun.edwin.builder.preview.";
+
+/// Only called by the Builder child process. Installed Edwin has no
+/// command-line or file override for its embedded bundle.
+pub fn run_employee_preview(bundle: Bundle, identifier: String) {
+    assert!(
+        identifier
+            .strip_prefix(PREVIEW_PREFIX)
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    );
+    launch(Launch::Preview { bundle, identifier });
+}
+
+fn launch(mode: Launch) {
+    let mut context = tauri::generate_context!();
+    let mut builder = tauri::Builder::default();
+    let preview = matches!(mode, Launch::Preview { .. });
+    if let Launch::Preview { bundle, identifier } = &mode {
+        // Tauri also uses this identifier for WebView2's user data directory.
+        context.config_mut().identifier.clone_from(identifier);
+        context.package_info_mut().name = "Edwin · 직원 화면 체험".into();
+        context.package_info_mut().version =
+            bundle.edition.version.parse().expect("검증된 배포판 버전");
+        context.config_mut().app.windows[0].title = "Edwin · 직원 화면 체험".into();
+    } else {
         // First: a second launch only brings up the running instance.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_launcher(app)
-        }))
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            Some(vec![AUTOSTART_ARG]),
-        ))
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                show_launcher(app)
+            }))
+            .plugin(tauri_plugin_autostart::init(
+                MacosLauncher::LaunchAgent,
+                Some(vec![AUTOSTART_ARG]),
+            ))
+            .plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    }
+    builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            #[cfg(edwin_edition)]
-            let bundle = Some(serde_json::from_str::<Bundle>(include_str!(env!(
-                "EDWIN_EDITION_FILE"
-            )))?);
-            #[cfg(not(edwin_edition))]
-            let bundle: Option<Bundle> = None;
-            let identifier = &app.config().identifier;
-            if identifier
-                != &bundle
-                    .as_ref()
-                    .map(|b| b.edition.identifier())
-                    .unwrap_or_else(|| "com.euiyun.edwin".into())
-            {
-                return Err("설치 프로그램과 배포판 ID가 일치하지 않습니다".into());
-            }
             let handle = app.handle().clone();
-            let config_dir = app.path().app_config_dir()?;
-            let log_dir = app.path().app_log_dir()?.join("jobs");
-            let settings_path = config_dir.join("settings.json");
-            let first_run = !settings_path.exists();
-            let (mut settings, settings_problem) = Settings::load_checked(&settings_path);
-            if let Some(b) = &bundle {
-                b.edition.apply(&mut settings);
-            }
-            if first_run {
-                // Marks the first run as done.
-                let _ = settings.save(&settings_path);
-            }
-            let hotkey = settings.hotkey.clone();
-            let settings_ok = settings_problem.is_none();
-            if let Some(problem) = settings_problem {
-                let _ = handle
-                    .notification()
-                    .builder()
-                    .title("Edwin")
-                    .body(problem)
-                    .show();
-            }
-            // Sign-ins made in Edwin's browser persist here.
-            let browser_profile = app.path().app_local_data_dir()?.join("browser-profile");
-            let mut ctx = Context::new(
-                settings,
-                Some(settings_path),
-                Arc::new(KeyringStore(identifier.clone())),
-                log_dir,
-            )
-            .with_browser_profile(browser_profile)
-            .with_skills_dir(config_dir.join("skills"))
-            .with_guides_dir(config_dir.join("guides"));
-            if let Some(bundle) = bundle {
-                ctx = ctx.with_bundle(bundle)?;
-            }
-            let ctx = Arc::new(ctx);
-            if !first_run && settings_ok {
-                let _ = ctx.migrate_key_origin();
-            }
+            let (ctx, config_dir, first_run) = match mode {
+                Launch::Preview { bundle, .. } => {
+                    let dir = app.path().app_local_data_dir()?;
+                    (Context::employee_preview(bundle, &dir)?, dir, true)
+                }
+                Launch::Installed(bundle) => {
+                    let identifier = &app.config().identifier;
+                    if identifier
+                        != &bundle
+                            .as_ref()
+                            .map(|b| b.edition.identifier())
+                            .unwrap_or_else(|| "com.euiyun.edwin".into())
+                    {
+                        return Err("설치 프로그램과 배포판 ID가 일치하지 않습니다".into());
+                    }
+                    let config_dir = app.path().app_config_dir()?;
+                    let log_dir = app.path().app_log_dir()?.join("jobs");
+                    let settings_path = config_dir.join("settings.json");
+                    let first_run = !settings_path.exists();
+                    let (mut settings, settings_problem) = Settings::load_checked(&settings_path);
+                    if let Some(b) = &bundle {
+                        b.edition.apply(&mut settings);
+                    }
+                    if first_run {
+                        // Marks the first run as done.
+                        let _ = settings.save(&settings_path);
+                    }
+                    let settings_ok = settings_problem.is_none();
+                    if let Some(problem) = settings_problem {
+                        let _ = handle
+                            .notification()
+                            .builder()
+                            .title("Edwin")
+                            .body(problem)
+                            .show();
+                    }
+                    // Sign-ins made in Edwin's browser persist here.
+                    let browser_profile = app.path().app_local_data_dir()?.join("browser-profile");
+                    let mut ctx = Context::new(
+                        settings,
+                        Some(settings_path),
+                        Arc::new(KeyringStore(identifier.clone())),
+                        log_dir,
+                    )
+                    .with_browser_profile(browser_profile)
+                    .with_skills_dir(config_dir.join("skills"))
+                    .with_guides_dir(config_dir.join("guides"));
+                    if let Some(bundle) = bundle {
+                        ctx = ctx.with_bundle(bundle)?;
+                    }
+                    if !first_run && settings_ok {
+                        let _ = ctx.migrate_key_origin();
+                    }
+                    (ctx, config_dir, first_run)
+                }
+            };
+            let hotkey = ctx.settings().hotkey;
             let jobs = JobManager::new(
-                ctx,
+                Arc::new(ctx),
                 Arc::new(TauriSink {
                     app: handle.clone(),
                 }),
@@ -925,6 +994,19 @@ pub fn run() {
             refresh_repos(&handle, std::time::Duration::ZERO);
 
             build_tray(&handle)?;
+            if preview {
+                // The Builder owns the write end. EOF also handles a Builder crash.
+                std::thread::spawn(move || {
+                    for line in std::io::stdin().lines() {
+                        match line.as_deref() {
+                            Ok("show") => show_launcher(&handle),
+                            _ => break,
+                        }
+                    }
+                    quit_app(&handle);
+                });
+                return Ok(());
+            }
             if first_run && !cfg!(debug_assertions) {
                 // Start with Windows by default; the user can turn it off in settings.
                 let _ = handle.autolaunch().enable();
@@ -1021,7 +1103,7 @@ pub fn run() {
             overlay::desktop_guide_copy,
             overlay::desktop_guide_refocus
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("Edwin을 시작할 수 없습니다");
 }
 

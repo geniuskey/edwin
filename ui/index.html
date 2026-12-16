@@ -8,6 +8,12 @@
   </head>
   <body>
     <div id="app">
+      <div id="employee-preview" hidden>
+        <strong>직원 화면 체험</strong>
+        <span id="preview-name"></span>
+        <span>PC와 웹에서 실행한 작업은 실제로 적용됩니다.</span>
+        <button class="btn small" id="preview-quit">체험 종료</button>
+      </div>
       <header class="bar" data-tauri-drag-region>
         <img class="logo" src="logo.png" alt="" draggable="false" data-tauri-drag-region />
         <button id="scope-chip" class="scope-chip" title="스킬 지정 해제 (Backspace)" hidden></button>

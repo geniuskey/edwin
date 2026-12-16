@@ -1000,12 +1000,15 @@ dependencies = [
 name = "edwin-studio"
 version = "0.1.0"
 dependencies = [
+ "edwin",
  "edwin-builder",
+ "edwin-core",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tempfile",
 ]
 
 [[package]]

@@ -55,6 +55,29 @@ fn verify_requires_one_matching_bundle_and_identifier() {
 }
 
 #[test]
+fn employee_preview_applies_the_unsaved_draft_without_changing_the_edition() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../editions");
+    let original = super::workspace::read(&root, "platform").unwrap();
+    let mut draft = original["config"].clone();
+    draft["name"] = serde_json::json!("체험용 팀");
+    draft["skills"] = serde_json::json!([]);
+    let bundle = super::workspace::resolve(&root, "platform", &draft).unwrap();
+    let dir = tempdir().unwrap();
+    let ctx = Context::employee_preview(bundle, dir.path()).unwrap();
+    assert_eq!(ctx.edition().unwrap().name, "체험용 팀");
+    assert!(ctx.skill("meeting-notes").is_some());
+    assert!(ctx.skill("release-review").is_none());
+    assert!(ctx.skills_dir.is_none());
+    assert!(ctx.llm().is_err());
+    draft["features"]["browser"] = serde_json::json!(true);
+    assert!(super::workspace::resolve(&root, "platform", &draft).is_err());
+    assert_eq!(
+        super::workspace::read(&root, "platform").unwrap()["config"],
+        original["config"]
+    );
+}
+
+#[test]
 fn samples_only_ship_selected_skills() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../editions");
     for (team, own, other) in [

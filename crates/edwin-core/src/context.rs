@@ -48,6 +48,7 @@ pub struct KeyBinding {
 
 pub struct Context {
     edition: Option<Edition>,
+    preview: bool,
     packaged: Vec<crate::skill::Skill>,
     pub http: reqwest::Client,
     pub settings: RwLock<Settings>,
@@ -93,6 +94,7 @@ impl Context {
     ) -> Self {
         Self {
             edition: None,
+            preview: false,
             packaged: vec![],
             http: reqwest::Client::builder()
                 .redirect(crate::llm::redirect_policy())
@@ -118,6 +120,27 @@ impl Context {
         self.packaged = skills;
         self.edition = Some(edition);
         Ok(self)
+    }
+
+    /// A fresh employee session. Never read the operator's saved settings,
+    /// credential manager, GitHub CLI login or personal skill folders.
+    pub fn employee_preview(bundle: Bundle, dir: &std::path::Path) -> anyhow::Result<Self> {
+        let mut ctx = Self::new(
+            Settings::default(),
+            None,
+            Arc::new(crate::settings::MemoryStore::default()),
+            dir.join("jobs"),
+        )
+        .with_browser_profile(dir.join("browser-profile"))
+        .with_skills_dir(dir.join("skills"))
+        .with_guides_dir(dir.join("guides"))
+        .with_bundle(bundle)?;
+        ctx.preview = true;
+        Ok(ctx)
+    }
+
+    pub fn is_preview(&self) -> bool {
+        self.preview
     }
 
     pub fn edition(&self) -> Option<&Edition> {
@@ -398,7 +421,7 @@ impl Context {
         let url = cfg.endpoint()?;
         let (key, trusted) = self.llm_key_for(&url, base_from_env);
         cfg.api_key = key;
-        cfg.headers = crate::llm::resolve_headers(&cfg.headers, trusted);
+        cfg.headers = crate::llm::resolve_headers(&cfg.headers, trusted && !self.preview);
         Ok(cfg)
     }
 
@@ -412,6 +435,9 @@ impl Context {
             .filter(|t| !t.trim().is_empty())
         {
             return Some((t, TokenSource::Stored));
+        }
+        if self.preview {
+            return None;
         }
         for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
             if let Ok(t) = std::env::var(var)
@@ -472,6 +498,57 @@ mod tests {
             ..c.settings().llm
         };
         c.llm_connection(&s).unwrap().api_key
+    }
+
+    #[tokio::test]
+    async fn employee_preview_is_ephemeral_and_uses_only_explicit_credentials() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let make_session = || {
+            let mut edition = Edition::default();
+            edition.features.insert(Feature::Github, true);
+            edition.policy.allow_personal_skills = true;
+            edition.llm = Some(crate::edition::Gateway {
+                base_url: "https://gateway.example/v1".into(),
+                model: "org".into(),
+            });
+            Context::employee_preview(
+                Bundle {
+                    edition,
+                    skills: vec![],
+                },
+                &root,
+            )
+            .unwrap()
+        };
+        let session = make_session();
+        assert!(session.is_preview());
+        assert_eq!(session.browser.profile, root.join("browser-profile"));
+        assert_eq!(session.skills_dir, Some(root.join("skills")));
+        assert_eq!(session.guides_dir, Some(root.join("guides")));
+        assert_eq!(session.log_dir, root.join("jobs"));
+        assert!(session.settings_path.is_none());
+        let mut settings = session.settings();
+        settings.hide_on_blur = false;
+        settings.llm.headers = "X-Local: ${PATH}\nX-Team: demo".into();
+        session.save_settings(settings).unwrap();
+        session.set_llm_key(Some("preview-key"), None).unwrap();
+        let llm = session.llm().unwrap();
+        assert_eq!(llm.api_key.as_deref(), Some("preview-key"));
+        assert_eq!(llm.headers, vec![("X-Team".into(), "demo".into())]);
+        let cancel = CancellationToken::new();
+        session
+            .secrets
+            .set(Secret::GitHubToken, "preview-token")
+            .unwrap();
+        assert_eq!(
+            session.github_token(&cancel).await.unwrap().0,
+            "preview-token"
+        );
+        let next = make_session();
+        assert!(next.github_token(&cancel).await.is_none());
+        assert!(next.llm().unwrap().api_key.is_none());
+        assert!(next.settings().hide_on_blur);
+        assert!(!root.join("settings.json").exists());
     }
 
     #[test]

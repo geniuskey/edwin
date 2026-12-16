@@ -13,6 +13,14 @@
   <div id="tree"></div>
   <button id="new" data-icon="plus">새 배포판</button>
   <div class="navbottom">
+    <div id="employee-session" hidden role="status">
+      <small id="employee-state"></small>
+      <strong id="employee-name"></strong>
+      <div class="row">
+        <button id="employee-show" data-icon="play">다시 열기</button>
+        <button id="employee-stop">종료</button>
+      </div>
+    </div>
     <button class="plain" id="output" data-icon="folder">결과 폴더 열기</button>
     <button class="plain" id="root" title="작업 폴더 변경"><span data-icon="drive"></span><span>작업 폴더<b id="rootpath">editions</b></span><span data-icon="swap"></span></button>
   </div>
@@ -21,7 +29,12 @@
 <main hidden>
 <header>
   <div><div id="crumb"></div><h1></h1></div>
-  <div class="row"><span id="dirty" hidden>저장 안 됨</span><button class="plain" id="location" data-icon="folder" title="배포판 폴더 열기" aria-label="배포판 폴더 열기"></button><button id="save" data-icon="save">설정 저장</button></div>
+  <div class="row">
+    <span id="dirty" hidden>저장 안 됨</span>
+    <button class="plain" id="location" data-icon="folder" title="배포판 폴더 열기" aria-label="배포판 폴더 열기"></button>
+    <button id="save" data-icon="save">설정 저장</button>
+    <button id="employee-start" data-icon="play" disabled>직원 화면으로 실행</button>
+  </div>
 </header>
 <div class="columns">
   <section class="editor">
