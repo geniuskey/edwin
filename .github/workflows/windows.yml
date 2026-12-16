@@ -69,7 +69,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { key: release }
-      - run: pnpm tauri build --bundles nsis -- --locked
+      # Invoke the CLI directly so the separator before Cargo's --locked survives.
+      - run: node node_modules/@tauri-apps/cli/tauri.js build --bundles nsis -- --locked
       - name: Package only the public installer
         run: |
           New-Item -ItemType Directory packages | Out-Null
