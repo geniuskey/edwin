@@ -283,6 +283,8 @@
     // A submit button's formmethod overrides the form's; Enter submits with the default button.
     const submitter = submits(target) ? target : editable && form?.elements ? [...form.elements].find(submits) : null;
     const method = form ? (submitter?.getAttribute("formmethod") || form.getAttribute("method") || "").toLowerCase() : null;
+    let action = null;
+    if (form) try { action = new URL(submitter?.getAttribute("formaction") || form.getAttribute("action") || "", form.ownerDocument.baseURI).href; } catch (_) { /* unparsable: unknown */ }
     const searchy = (n) => (n.type || "").toLowerCase() === "search" || role(n) === "searchbox" || /search|검색|query|keyword|^q$/i.test(`${n.name || ""} ${n.id || ""} ${n.getAttribute("aria-label") || ""} ${n.placeholder || ""}`);
     return {
       role: crl,
@@ -300,6 +302,8 @@
       inForm: !!form,
       // "" when the form names no method: scripts often send it as a POST.
       formMethod: method,
+      // Where submitting sends the browser.
+      formAction: action,
       // A POST form is never "just a search", whatever fields it holds.
       formSearch: form && method !== "post" ? !!closest(form, "[role=search]") || !!form.querySelector("input[type=search]") || (!form.querySelector("input[type=password], textarea") && [...form.querySelectorAll("input")].some((i) => TEXT_LIKE((i.type || "").toLowerCase()) && searchy(i))) : false,
       isSubmit: submits(target) && (target.tagName !== "BUTTON" || !!(target.form || closest(target, "form"))),

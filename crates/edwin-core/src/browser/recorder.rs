@@ -5,7 +5,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
 const SCRIPT: &str = include_str!("recorder.js");
@@ -121,7 +121,14 @@ impl Recording {
         let mut failures = 0;
         loop {
             let event = tokio::select! {
-                event = events.recv() => event.map_err(|_| anyhow!("브라우저 이벤트 연결이 끊겨 녹화를 끝냈습니다"))?,
+                event = events.recv() => match event {
+                    Ok(e) => e,
+                    Err(RecvError::Lagged(_)) => {
+                        self.notice = "일부 동작이 녹화되지 않았을 수 있습니다. 단계를 확인하세요".into();
+                        continue;
+                    }
+                    Err(RecvError::Closed) => bail!("브라우저 이벤트 연결이 끊겨 녹화를 끝냈습니다"),
+                },
                 _ = tick.tick() => {
                     if !browser.is_alive() { bail!("브라우저 연결이 끊겼습니다"); }
                     if self.update_controls(browser, binding, origin, paused).await.is_ok() {

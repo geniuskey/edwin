@@ -4,7 +4,7 @@
 use anyhow::{Result, anyhow, bail};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,6 +12,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+/// Dialogs kept for the next tool result; older ones are only counted.
+const KEEP_DIALOGS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct Event {
@@ -35,10 +37,36 @@ pub struct Cdp {
     next_id: Arc<AtomicU64>,
     events: broadcast::Sender<Event>,
     closed: Arc<AtomicBool>,
-    /// JavaScript dialogs closed since last taken.
-    dialogs: Arc<Mutex<Vec<Dialog>>>,
+    /// JavaScript dialogs closed since last taken, and how many more were.
+    dialogs: Arc<Mutex<(Vec<Dialog>, usize)>>,
     /// An action the user approved is running: its confirm dialogs are accepted.
     approved: Arc<AtomicBool>,
+    /// A web task drives the browser: Edwin closes dialogs. Otherwise they
+    /// are the user's to answer.
+    handling: Arc<AtomicBool>,
+    /// Sessions with a dialog left open for the user.
+    open: Arc<Mutex<HashSet<String>>>,
+}
+
+/// A page can open dialogs in a loop: keep the latest few, count the rest.
+fn keep_dialog(kept: &mut (Vec<Dialog>, usize), d: Dialog) {
+    if kept.0.len() == KEEP_DIALOGS {
+        kept.0.remove(0);
+        kept.1 += 1;
+    }
+    kept.0.push(d);
+}
+
+fn answer_dialog(id: u64, session: &str, accept: bool) -> Message {
+    let mut m = json!({
+        "id": id,
+        "method": "Page.handleJavaScriptDialog",
+        "params": {"accept": accept},
+    });
+    if !session.is_empty() {
+        m["sessionId"] = json!(session);
+    }
+    Message::Text(m.to_string().into())
 }
 
 impl Cdp {
@@ -52,8 +80,10 @@ impl Cdp {
         let (events, _) = broadcast::channel(512);
         let closed = Arc::new(AtomicBool::new(false));
         let next_id = Arc::new(AtomicU64::new(1));
-        let dialogs: Arc<Mutex<Vec<Dialog>>> = Arc::default();
+        let dialogs: Arc<Mutex<(Vec<Dialog>, usize)>> = Arc::default();
         let approved = Arc::new(AtomicBool::new(false));
+        let handling = Arc::new(AtomicBool::new(false));
+        let open: Arc<Mutex<HashSet<String>>> = Arc::default();
 
         tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
@@ -69,6 +99,7 @@ impl Cdp {
             dialogs.clone(),
             approved.clone(),
         );
+        let (on, left) = (handling.clone(), open.clone());
         tokio::spawn(async move {
             while let Some(Ok(msg)) = stream.next().await {
                 let Message::Text(text) = msg else { continue };
@@ -88,37 +119,48 @@ impl Cdp {
                         let _ = tx.send(r);
                     }
                 } else if let Some(method) = v.get("method").and_then(Value::as_str) {
-                    // A dialog blocks the page and every call into it: close it
-                    // right away. Leaving a page is allowed; a confirm only
-                    // during an action the user approved.
+                    let session = v["sessionId"].as_str().unwrap_or_default();
+                    // A dialog blocks the page and every call into it: during
+                    // a web task close it right away. Leaving a page is
+                    // allowed; a confirm only during an action the user approved.
                     if method == "Page.javascriptDialogOpening" {
-                        let kind = v["params"]["type"].as_str().unwrap_or("dialog");
-                        let accept = match kind {
-                            "alert" | "beforeunload" => true,
-                            "confirm" => ok.load(Ordering::SeqCst),
-                            _ => false,
-                        };
-                        let mut m = json!({
-                            "id": ids.fetch_add(1, Ordering::SeqCst),
-                            "method": "Page.handleJavaScriptDialog",
-                            "params": {"accept": accept},
-                        });
-                        if let Some(sid) = v.get("sessionId") {
-                            m["sessionId"] = sid.clone();
+                        let mut waiting = left.lock().unwrap();
+                        if on.load(Ordering::SeqCst) {
+                            drop(waiting);
+                            let kind = v["params"]["type"].as_str().unwrap_or("dialog");
+                            let accept = match kind {
+                                "alert" | "beforeunload" => true,
+                                "confirm" => ok.load(Ordering::SeqCst),
+                                _ => false,
+                            };
+                            let id = ids.fetch_add(1, Ordering::SeqCst);
+                            let _ = out.send(answer_dialog(id, session, accept));
+                            let text: String = v["params"]["message"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .chars()
+                                .take(500)
+                                .collect();
+                            keep_dialog(
+                                &mut dl.lock().unwrap(),
+                                Dialog {
+                                    session_id: (!session.is_empty()).then(|| session.to_string()),
+                                    kind: kind.to_string(),
+                                    text,
+                                    accepted: accept,
+                                },
+                            );
+                        } else {
+                            waiting.insert(session.to_string());
                         }
-                        let _ = out.send(Message::Text(m.to_string().into()));
-                        let text: String = v["params"]["message"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .chars()
-                            .take(500)
-                            .collect();
-                        dl.lock().unwrap().push(Dialog {
-                            session_id: v["sessionId"].as_str().map(str::to_string),
-                            kind: kind.to_string(),
-                            text,
-                            accepted: accept,
-                        });
+                    } else if method == "Page.javascriptDialogClosed" {
+                        left.lock().unwrap().remove(session);
+                    }
+                    if !matches!(
+                        method,
+                        "Runtime.bindingCalled" | "Target.detachedFromTarget"
+                    ) {
+                        continue;
                     }
                     let _ = ev.send(Event {
                         method: method.to_string(),
@@ -144,6 +186,8 @@ impl Cdp {
             closed,
             dialogs,
             approved,
+            handling,
+            open,
         })
     }
 
@@ -151,14 +195,30 @@ impl Cdp {
         self.closed.load(Ordering::SeqCst)
     }
 
-    pub fn take_dialogs(&self) -> Vec<Dialog> {
+    /// Dialogs closed since last taken, and how many more were not kept.
+    pub fn take_dialogs(&self) -> (Vec<Dialog>, usize) {
         std::mem::take(&mut *self.dialogs.lock().unwrap())
+    }
+
+    /// While on, Edwin closes the pages' dialogs; turning it on also closes
+    /// the ones left open for the user, which would block every call.
+    pub fn set_handling(&self, on: bool) {
+        let mut waiting = self.open.lock().unwrap();
+        self.handling.store(on, Ordering::SeqCst);
+        if on {
+            *self.dialogs.lock().unwrap() = Default::default();
+            for session in waiting.drain() {
+                let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+                let _ = self.tx.send(answer_dialog(id, &session, false));
+            }
+        }
     }
 
     pub fn set_approved(&self, on: bool) {
         self.approved.store(on, Ordering::SeqCst);
     }
 
+    /// Binding calls and detached sessions.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
     }
@@ -185,6 +245,11 @@ impl Cdp {
         }
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        // The reader may have failed the waiting calls just before the insert.
+        if self.is_closed() {
+            self.pending.lock().unwrap().remove(&id);
+            bail!("브라우저 연결이 끊어졌습니다");
+        }
         self.tx
             .send(Message::Text(msg.to_string().into()))
             .map_err(|_| anyhow!("브라우저 연결이 끊어졌습니다"))?;
@@ -197,5 +262,33 @@ impl Cdp {
                 Err(anyhow!("{method}: 응답 시간 초과"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_latest_dialogs() {
+        let mut kept = (vec![], 0);
+        for i in 0..12 {
+            keep_dialog(
+                &mut kept,
+                Dialog {
+                    session_id: None,
+                    kind: "alert".into(),
+                    text: i.to_string(),
+                    accepted: true,
+                },
+            );
+        }
+        assert_eq!(kept.0.len(), KEEP_DIALOGS);
+        assert_eq!(kept.1, 12 - KEEP_DIALOGS);
+        assert_eq!(kept.0[0].text, "7");
+        let m = answer_dialog(3, "s1", false).into_text().unwrap();
+        let v: Value = serde_json::from_str(m.as_str()).unwrap();
+        assert_eq!(v["sessionId"], "s1");
+        assert_eq!(v["params"]["accept"], false);
     }
 }

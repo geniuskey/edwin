@@ -113,6 +113,7 @@ pub async fn run(jc: &JobCtx, goal: &str, skill: Option<&Skill>) -> JobResultT<S
     };
     let browser = guard.as_mut().expect("browser launched");
     browser.reset_reporting();
+    browser.handle_dialogs(true);
     let exe = browser
         .executable
         .file_stem()
@@ -143,6 +144,7 @@ pub async fn run(jc: &JobCtx, goal: &str, skill: Option<&Skill>) -> JobResultT<S
         call_seq: 0,
     };
     let outcome = agent_loop(jc, browser, &mut cfg, goal, skill, &mut run).await;
+    browser.handle_dialogs(false);
     run.report.sites = run.sites.iter().cloned().collect();
     let url = browser.current_url();
     run.report.final_url = (!url.is_empty() && url != "about:blank").then_some(url);
@@ -322,13 +324,17 @@ async fn agent_loop(
                     .unwrap_or("계속할까요?")
                     .to_string();
                 let login = args["reason"] == "login";
+                // The user may use the page meanwhile: its dialogs are theirs.
+                browser.handle_dialogs(false);
                 if login {
                     tokio::select! {
                         _ = browser.bring_to_front() => {}
                         _ = jc.cancel.cancelled() => return Err(JobError::Cancelled),
                     }
                 }
-                let answer = jc.ask(Prompt::Ask { question, login }).await?;
+                let answer = jc.ask(Prompt::Ask { question, login }).await;
+                browser.handle_dialogs(true);
+                let answer = answer?;
                 let text = match answer {
                     Response::Answer { text } if !text.trim().is_empty() => text,
                     _ => "(사용자가 답 없이 계속하라고 했습니다)".into(),
@@ -497,16 +503,15 @@ async fn browser_action(
         o = browser.execute(name, input) => o,
         _ = jc.cancel.cancelled() => {
             browser.set_approved(false);
+            browser.release_mouse().await;
             return Err(JobError::Cancelled);
         }
     };
     browser.set_approved(false);
     run.report.actions += 1;
     // The tab acted on and the one now active (a tab the page opened).
-    let mut landed: Vec<String> = [browser.tab_url(acted.as_deref()), browser.current_url()]
-        .iter()
-        .filter_map(|u| host_of(u))
-        .collect();
+    let urls = [browser.tab_url(acted.as_deref()), browser.current_url()];
+    let mut landed: Vec<String> = urls.iter().filter_map(|u| host_of(u)).collect();
     landed.dedup();
     run.sites.extend(landed.iter().cloned());
     if changes && !out.is_error {
@@ -522,8 +527,9 @@ async fn browser_action(
     // Tab lists hide off-list tabs themselves (below).
     if let Some(s) = skill
         && !matches!(name, "list_tabs" | "new_tab" | "close_tab")
-        && let Some(host) = landed.iter().find(|h| !s.site_allowed(h))
+        && let Some(url) = urls.iter().find(|u| off_list(s, u))
     {
+        let host = place(url);
         jc.end_step(
             &step_id,
             StepStatus::Failed,
@@ -566,13 +572,28 @@ fn host_of(url: &str) -> Option<String> {
         .and_then(|u| u.host_str().map(str::to_string))
 }
 
+/// Whether a skill with `sites` may not use the page at `url`. Pages
+/// without a host (file:, edge://, data:) are off the list; a blank tab is not.
+fn off_list(skill: &Skill, url: &str) -> bool {
+    if skill.meta.sites.is_empty() {
+        return false;
+    }
+    match host_of(url) {
+        Some(h) => !skill.site_allowed(&h),
+        None => !url.is_empty() && url != "about:blank",
+    }
+}
+
+/// A page's host, or its scheme when it has none ("file: page").
+fn place(url: &str) -> String {
+    host_of(url).unwrap_or_else(|| format!("{}: page", url.split(':').next().unwrap_or_default()))
+}
+
 /// Blank the titles and URLs of tabs on sites the skill may not use.
 fn hide_off_list_tabs(content: &mut [Value], skill: &Skill) {
     for b in content.iter_mut().filter(|b| b["type"] == "browser_state") {
         for t in b["tabs"].as_array_mut().into_iter().flatten() {
-            if host_of(t["url"].as_str().unwrap_or_default())
-                .is_some_and(|h| !skill.site_allowed(&h))
-            {
+            if off_list(skill, t["url"].as_str().unwrap_or_default()) {
                 t["title"] = json!("");
                 t["url"] = json!("(a site this skill may not use)");
             }
@@ -692,12 +713,12 @@ fn gate(
                 ));
             }
         }
-        if !preview.host.is_empty() && !s.site_allowed(&preview.host) {
+        if off_list(s, &preview.url) {
             if name == "switch_tab" || READING.contains(&name) {
                 return Gate::Refuse(format!(
                     "Error: this skill may only use these sites: {}. {} is not one of them, so \"{name}\" was not performed. Navigate to an allowed site.",
                     s.meta.sites.join(", "),
-                    preview.host
+                    place(&preview.url)
                 ));
             }
             if ACTING.contains(&name) {
@@ -707,7 +728,7 @@ fn gate(
         if !preview.link_host.is_empty() && !s.site_allowed(&preview.link_host) {
             if s.read_only() {
                 return Gate::Refuse(format!(
-                    "Error: this link leads to {}, which this skill may not use (sites: {}), so it was not opened.",
+                    "Error: this link or form leads to {}, which this skill may not use (sites: {}), so it was not opened.",
                     preview.link_host,
                     s.meta.sites.join(", ")
                 ));
@@ -919,7 +940,11 @@ mod tests {
             consequential,
             activates: false,
             what: "버튼 ‘보내기’ 클릭".into(),
-            url: format!("https://{host}/"),
+            url: if host.is_empty() {
+                "about:blank".into()
+            } else {
+                format!("https://{host}/")
+            },
             host: host.into(),
             ..Default::default()
         }
@@ -1079,6 +1104,40 @@ mod tests {
             Gate::Run
         );
         assert_eq!(g("switch_tab", &mut preview(false, ""), &ro), Gate::Run);
+        // Pages without a host are off the list too.
+        for url in [
+            "file:///C:/Users/me/secret.txt",
+            "edge://settings/passwords",
+            "data:text/html,<p>x</p>",
+            "blob:https://corp.com/1",
+        ] {
+            let at = |p: &mut Preview| {
+                p.url = url.into();
+                p.host.clear();
+            };
+            let mut p = preview(false, "");
+            at(&mut p);
+            assert!(
+                matches!(g("get_page_text", &mut p, &ro), Gate::Refuse(_)),
+                "{url}"
+            );
+            let mut p = preview(false, "");
+            at(&mut p);
+            assert!(
+                matches!(g("switch_tab", &mut p, &rw), Gate::Refuse(_)),
+                "{url}"
+            );
+            let mut p = preview(false, "");
+            at(&mut p);
+            assert_eq!(
+                g("left_click", &mut p, &rw),
+                Gate::Confirm { remember: false }
+            );
+        }
+        let any = skill("  tools: [browser]\n");
+        let mut p = preview(false, "");
+        p.url = "file:///C:/x.html".into();
+        assert_eq!(g("get_page_text", &mut p, &any), Gate::Run);
 
         // Read-only: no drags, and Enter or Space only in search fields.
         assert!(matches!(
@@ -1142,6 +1201,7 @@ mod tests {
             {"tab_id": "tab-1", "title": "Rooms", "url": "https://corp.com/rooms"},
             {"tab_id": "tab-2", "title": "Inbox (3)", "url": "https://mail.evil.io/"},
             {"tab_id": "tab-3", "title": "", "url": "about:blank"},
+            {"tab_id": "tab-4", "title": "secret.txt", "url": "file:///C:/secret.txt"},
         ]})];
         hide_off_list_tabs(&mut content, &s);
         let tabs = &content[0]["tabs"];
@@ -1149,6 +1209,8 @@ mod tests {
         assert_eq!(tabs[1]["title"], "");
         assert!(!tabs[1]["url"].as_str().unwrap().contains("evil"));
         assert_eq!(tabs[2]["url"], "about:blank");
+        assert_eq!(tabs[3]["title"], "");
+        assert_eq!(place("file:///C:/secret.txt"), "file: page");
     }
 
     #[test]

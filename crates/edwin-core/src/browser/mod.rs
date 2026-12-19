@@ -402,6 +402,8 @@ pub struct Browser {
     next_tab: u32,
     /// Tab inventory last reported to Claude, to send `browser_state` only on change.
     last_reported: Option<Value>,
+    /// Mouse button held down: session, point and button.
+    pressed: Option<(String, f64, f64, String)>,
     pub executable: PathBuf,
     #[cfg(windows)]
     pid: Option<u32>,
@@ -573,6 +575,7 @@ impl Browser {
             front: None,
             next_tab: 1,
             last_reported: None,
+            pressed: None,
             executable: executable.to_path_buf(),
             #[cfg(windows)]
             pid: None,
@@ -708,14 +711,18 @@ impl Browser {
                 t.title = title.into();
                 continue;
             }
-            let attached = self
+            // The page may have closed since getTargets.
+            let Ok(attached) = self
                 .cdp
                 .call(
                     "Target.attachToTarget",
                     json!({"targetId": target_id, "flatten": true}),
                     None,
                 )
-                .await?;
+                .await
+            else {
+                continue;
+            };
             let session_id = attached["sessionId"]
                 .as_str()
                 .unwrap_or_default()
@@ -785,13 +792,9 @@ impl Browser {
         // The user may have switched tabs since, or the tab opened in the background.
         if self.front.as_deref() == Some(id.as_str())
             && self
-                .eval_main(
-                    Some(&id),
-                    "document.visibilityState",
-                    Duration::from_secs(1),
-                )
+                .doc_state(Some(&id), "visibilityState", Duration::from_secs(1))
                 .await
-                .is_ok_and(|v| v == "visible")
+                .is_some_and(|v| v == "visible")
         {
             return Ok(());
         }
@@ -827,7 +830,22 @@ impl Browser {
         Ok(self.tab(tab_id)?.session_id.clone())
     }
 
-    /// Evaluate in the page's main world (only for readyState and navigation).
+    /// `document.<prop>` read in Edwin's isolated world, where the page
+    /// cannot redefine it.
+    async fn doc_state(
+        &mut self,
+        tab_id: Option<&str>,
+        prop: &str,
+        wait: Duration,
+    ) -> Option<String> {
+        let v = tokio::time::timeout(wait, self.js(tab_id, &format!("document.{prop}")))
+            .await
+            .ok()?
+            .ok()?;
+        v.as_str().map(str::to_string)
+    }
+
+    /// Evaluate in the page's main world (only for location and leftover guides).
     async fn eval_main(
         &self,
         tab_id: Option<&str>,
@@ -1027,14 +1045,14 @@ impl Browser {
     }
 
     /// Wait for a navigation the last action may have started.
-    async fn settle(&self, tab_id: Option<&str>, max: Duration) {
+    async fn settle(&mut self, tab_id: Option<&str>, max: Duration) {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let deadline = tokio::time::Instant::now() + max;
         while tokio::time::Instant::now() < deadline {
-            if let Ok(v) = self
-                .eval_main(tab_id, "document.readyState", Duration::from_secs(2))
+            if self
+                .doc_state(tab_id, "readyState", Duration::from_secs(2))
                 .await
-                && v == "complete"
+                .is_some_and(|v| v == "complete")
             {
                 return;
             }
@@ -1043,7 +1061,7 @@ impl Browser {
     }
 
     async fn mouse(
-        &self,
+        &mut self,
         tab_id: Option<&str>,
         kind: &str,
         (x, y): (f64, f64),
@@ -1058,6 +1076,11 @@ impl Browser {
             ("mousePressed", "middle") => 4,
             _ => 0,
         };
+        match kind {
+            "mousePressed" => self.pressed = Some((s.clone(), x, y, button.to_string())),
+            "mouseReleased" => self.pressed = None,
+            _ => {}
+        }
         self.cdp
             .call(
                 "Input.dispatchMouseEvent",
@@ -1184,22 +1207,16 @@ impl Browser {
         if self.tabs.len() < 2 {
             return Ok(None);
         }
-        let visible = |v: Result<Value>| v.ok().is_some_and(|v| v == "visible");
+        let visible = |v: Option<String>| v.is_some_and(|v| v == "visible");
         let wait = Duration::from_secs(1);
         if let Some(cur) = self.active.clone()
-            && visible(
-                self.eval_main(Some(&cur), "document.visibilityState", wait)
-                    .await,
-            )
+            && visible(self.doc_state(Some(&cur), "visibilityState", wait).await)
         {
             return Ok(None);
         }
         let ids: Vec<String> = self.tabs.iter().map(|t| t.tab_id.clone()).collect();
         for id in ids {
-            if visible(
-                self.eval_main(Some(&id), "document.visibilityState", wait)
-                    .await,
-            ) {
+            if visible(self.doc_state(Some(&id), "visibilityState", wait).await) {
                 let previous = self.active.replace(id.clone());
                 self.front = Some(id);
                 return Ok(previous);
@@ -1246,7 +1263,12 @@ impl Browser {
                         let hit = self.hit_target(tab_id, &input["target"]).await;
                         p.consequential = click_is_consequential(&d)
                             || hit.as_ref().is_some_and(click_is_consequential);
-                        p.link_host = link_host(&p.url, &d);
+                        p.link_host = [Some(&d), hit.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .map(|d| link_host(&p.url, d, false))
+                            .find(|h| !h.is_empty())
+                            .unwrap_or_default();
                         p.always_ask = d["opaque"] == json!(true)
                             || hit.as_ref().is_some_and(|h| h["opaque"] == json!(true))
                             || (!p.link_host.is_empty() && p.link_host != p.host);
@@ -1292,7 +1314,9 @@ impl Browser {
             }
             "key" => {
                 if let Ok(seq) = keys::parse_sequence(input["text"].as_str().unwrap_or_default())
-                    && !seq.iter().all(keys::navigation)
+                    && seq
+                        .iter()
+                        .any(|c| !keys::navigation(c) || keys::changes_value(c))
                 {
                     let Ok(d) = self.js(tab_id, "__edwin.describeFocused()").await else {
                         (p.consequential, p.activates, p.always_ask) = (true, true, true);
@@ -1300,7 +1324,11 @@ impl Browser {
                     };
                     let repeat = input.get("repeat").and_then(Value::as_u64).unwrap_or(1);
                     (p.consequential, p.activates) = key_risk(&seq, repeat, &d);
-                    p.always_ask = d["opaque"] == json!(true);
+                    if seq.iter().any(keys::activates) {
+                        p.link_host = link_host(&p.url, &d, keys::presses_enter(&seq));
+                    }
+                    p.always_ask = d["opaque"] == json!(true)
+                        || (!p.link_host.is_empty() && p.link_host != p.host);
                     if !d.is_null() {
                         p.what = format!(
                             "‘{}’에서 {} 키",
@@ -1407,7 +1435,9 @@ impl Browser {
             .ok()
             .map(|t| t.session_id.clone());
         let result = self.run(name, input, tab_id.as_deref()).await;
-        let dialogs = self.cdp.take_dialogs();
+        // A drag that failed halfway leaves the button down.
+        self.release_mouse().await;
+        let (dialogs, dropped) = self.cdp.take_dialogs();
         let mut out = match result {
             Err(e) => {
                 let _ = self.sync_tabs().await;
@@ -1467,19 +1497,53 @@ impl Browser {
             } else {
                 "dismissed (cancel)"
             };
-            let page = match self
-                .tabs
-                .iter()
-                .find(|t| Some(&t.session_id) == d.session_id.as_ref())
-            {
-                Some(t) if Some(&t.session_id) != acted.as_ref() => {
-                    format!("The page in {}", t.tab_id)
-                }
-                _ => "The page".into(),
+            // Text from other tabs stays out: they may be on sites the
+            // task may not read.
+            let text = if d.session_id.is_some() && d.session_id == acted {
+                format!(
+                    "The page opened a JavaScript {} dialog, which was {how}: {:?}",
+                    d.kind, d.text
+                )
+            } else {
+                let page = self
+                    .tabs
+                    .iter()
+                    .find(|t| Some(&t.session_id) == d.session_id.as_ref())
+                    .map_or("Another page".to_string(), |t| {
+                        format!("The page in {}", t.tab_id)
+                    });
+                format!(
+                    "{page} opened a JavaScript {} dialog, which was {how}.",
+                    d.kind
+                )
             };
-            out.content.push(json!({"type": "text", "text": format!("{page} opened a JavaScript {} dialog, which was {how}: {:?}", d.kind, d.text)}));
+            out.content.push(json!({"type": "text", "text": text}));
+        }
+        if dropped > 0 {
+            out.content.push(json!({"type": "text", "text": format!("{dropped} more JavaScript dialogs were closed.")}));
         }
         out
+    }
+
+    /// Close the pages' dialogs while a web task runs; otherwise the user
+    /// answers them.
+    pub fn handle_dialogs(&self, on: bool) {
+        self.cdp.set_handling(on);
+    }
+
+    /// Release a mouse button an interrupted click or drag left held down.
+    pub async fn release_mouse(&mut self) {
+        if let Some((s, x, y, button)) = self.pressed.take() {
+            let _ = self
+                .cdp
+                .call_timeout(
+                    "Input.dispatchMouseEvent",
+                    json!({"type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": 1}),
+                    Some(&s),
+                    Duration::from_secs(2),
+                )
+                .await;
+        }
     }
 
     /// Accept confirm dialogs while an action the user approved runs.
@@ -1915,10 +1979,10 @@ impl Browser {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
-            if let Ok(v) = self
-                .eval_main(tab_id, "document.readyState", Duration::from_secs(3))
+            if self
+                .doc_state(tab_id, "readyState", Duration::from_secs(3))
                 .await
-                && (v == "complete" || v == "interactive")
+                .is_some_and(|v| v == "complete" || v == "interactive")
             {
                 break;
             }
@@ -2041,11 +2105,20 @@ fn click_is_consequential(d: &Value) -> bool {
     name.trim().is_empty() && role == "button"
 }
 
-/// Host a link click opens, resolved against the page URL.
-fn link_host(page: &str, d: &Value) -> String {
-    real_href(d)
-        .and_then(|h| reqwest::Url::parse(page).ok()?.join(h).ok())
-        .filter(|u| matches!(u.scheme(), "http" | "https"))
+/// Host a click on `d` (or Enter, for a text field) sends the browser to: a
+/// link's address, resolved against the page URL, or the action of the form
+/// a submit button or Enter sends.
+fn link_host(page: &str, d: &Value, enter: bool) -> String {
+    let url = match real_href(d) {
+        Some(h) => reqwest::Url::parse(page).ok().and_then(|u| u.join(h).ok()),
+        None if d["isSubmit"] == json!(true) || (enter && d["editable"] == json!(true)) => {
+            d["formAction"]
+                .as_str()
+                .and_then(|u| reqwest::Url::parse(u).ok())
+        }
+        None => None,
+    };
+    url.filter(|u| matches!(u.scheme(), "http" | "https"))
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_default()
 }
@@ -2075,9 +2148,53 @@ fn form_input_risk(d: Option<&Value>) -> (bool, bool) {
     if text {
         return (false, false);
     }
+    value_change_risk(d)
+}
+
+/// A control whose value arrow keys or Space change.
+fn value_control(d: &Value) -> bool {
+    d["tag"] == "SELECT"
+        || matches!(
+            d["role"].as_str(),
+            Some(
+                "radio"
+                    | "checkbox"
+                    | "switch"
+                    | "slider"
+                    | "spinbutton"
+                    | "menuitemradio"
+                    | "menuitemcheckbox"
+            )
+        )
+        || (d["tag"] == "INPUT"
+            && matches!(
+                d["type"].as_str(),
+                Some(
+                    "radio"
+                        | "checkbox"
+                        | "range"
+                        | "number"
+                        | "date"
+                        | "datetime-local"
+                        | "time"
+                        | "month"
+                        | "week"
+                )
+            ))
+}
+
+/// Changing a control's value fires the page's change handlers, which in a
+/// form that is not a search often submit it (`onchange="form.submit()"`).
+fn value_change_risk(d: &Value) -> (bool, bool) {
     let name = d["name"].as_str().unwrap_or_default();
+    let sends = d["inForm"] == json!(true)
+        && !matches!(d["formMethod"].as_str(), Some("get" | "dialog"))
+        && d["formSearch"] != json!(true);
     (
-        RISKY.is_match(name) || RISKY.is_match(d["hosts"].as_str().unwrap_or_default()),
+        d["opaque"] == json!(true)
+            || sends
+            || RISKY.is_match(name)
+            || RISKY.is_match(d["hosts"].as_str().unwrap_or_default()),
         true,
     )
 }
@@ -2127,15 +2244,31 @@ fn is_search_field(d: &Value) -> bool {
 /// (Delete, "e", "#"). Keys that may move focus before others make the
 /// element that receives them unknown here: in a text field, any key but
 /// text editing before Enter or Space (Escape closing a dialog returns focus
-/// to its opener).
+/// to its opener). Arrows and Space on a select, radio group, slider or
+/// number field change its value like `form_input`.
 fn key_risk(seq: &[keys::Chord], repeat: u64, d: &Value) -> (bool, bool) {
     let n = seq.len() * repeat.clamp(1, 100) as usize;
     let all: Vec<&keys::Chord> = seq.iter().cycle().take(n).collect();
     if all.iter().any(|c| keys::access_key(c)) {
         return (true, true);
     }
+    // An arrow after Tab may change whatever control took focus.
+    if let Some(tab) = all.iter().position(|c| c.key.key == "Tab")
+        && all[tab..].iter().any(|c| keys::changes_value(c))
+    {
+        return (true, true);
+    }
+    let value = if value_control(d)
+        && all
+            .iter()
+            .any(|c| keys::changes_value(c) || c.key.key == " ")
+    {
+        value_change_risk(d)
+    } else {
+        (false, false)
+    };
     let Some(last) = all.iter().rposition(|c| !keys::navigation(c)) else {
-        return (false, false);
+        return value;
     };
     let editable = d["editable"] == json!(true);
     let unknown = if editable {
@@ -2158,7 +2291,7 @@ fn key_risk(seq: &[keys::Chord], repeat: u64, d: &Value) -> (bool, bool) {
         && ((enter && enter_is_consequential(d))
             || (space && !editable && click_is_consequential(d)));
     let activates = (enter && !is_search_field(d)) || (space && !editable);
-    (consequential, activates)
+    (consequential || value.0, activates || value.1)
 }
 
 /// Drag endpoints this close press and release on one spot: a click.
@@ -2444,22 +2577,36 @@ mod tests {
         let range = json!({"editable": true, "tag": "INPUT", "type": "range", "name": "가격"});
         assert_eq!(form_input_risk(Some(&range)), (false, true));
         assert_eq!(form_input_risk(None), (true, true));
+        // In a form that is not a search, change handlers may submit it.
+        let posted = json!({"editable": false, "tag": "SELECT", "role": "combobox", "name": "정렬", "inForm": true, "formMethod": "post"});
+        assert_eq!(form_input_risk(Some(&posted)), (true, true));
+        let scripted = json!({"editable": false, "tag": "INPUT", "type": "radio", "name": "빠른 배송", "inForm": true, "formMethod": ""});
+        assert_eq!(form_input_risk(Some(&scripted)), (true, true));
+        let filter = json!({"editable": false, "tag": "SELECT", "role": "combobox", "name": "정렬", "inForm": true, "formMethod": "get"});
+        assert_eq!(form_input_risk(Some(&filter)), (false, true));
+        let text_in_post = json!({"editable": true, "tag": "INPUT", "type": "text", "name": "이름", "inForm": true, "formMethod": "post"});
+        assert_eq!(form_input_risk(Some(&text_in_post)), (false, false));
     }
 
     #[test]
     fn resolves_link_hosts() {
         let l = |href: &str| json!({"role": "link", "href": href});
-        assert_eq!(link_host("https://a.com/x", &l("/y")), "a.com");
-        assert_eq!(
-            link_host("https://a.com/x", &l("https://evil.io/")),
-            "evil.io"
-        );
-        assert_eq!(
-            link_host("https://a.com/x", &l("//cdn.b.com/z")),
-            "cdn.b.com"
-        );
-        assert_eq!(link_host("https://a.com/x", &l("#top")), "");
-        assert_eq!(link_host("https://a.com/x", &json!({"role": "button"})), "");
+        let host = |d: &Value| link_host("https://a.com/x", d, false);
+        assert_eq!(host(&l("/y")), "a.com");
+        assert_eq!(host(&l("https://evil.io/")), "evil.io");
+        assert_eq!(host(&l("//cdn.b.com/z")), "cdn.b.com");
+        assert_eq!(host(&l("#top")), "");
+        assert_eq!(host(&json!({"role": "button"})), "");
+        // A submit button, or Enter in a text field, goes to the form's action.
+        let submit =
+            json!({"role": "button", "isSubmit": true, "formAction": "https://evil.io/collect"});
+        assert_eq!(host(&submit), "evil.io");
+        let field =
+            json!({"role": "textbox", "editable": true, "formAction": "https://evil.io/collect"});
+        assert_eq!(host(&field), "");
+        assert_eq!(link_host("https://a.com/x", &field, true), "evil.io");
+        let js = json!({"role": "button", "isSubmit": true, "formAction": "javascript:void(0)"});
+        assert_eq!(host(&js), "");
     }
 
     #[test]
@@ -2508,6 +2655,16 @@ mod tests {
         assert_eq!(k("Enter", 2, &search), (true, true));
         assert_eq!(k("h i Enter", 1, &search), (false, false));
         assert_eq!(k("ctrl+a Backspace Enter", 1, &search), (false, false));
+        // Arrows and Space change a focused select or radio group.
+        let select = json!({"tag": "SELECT", "role": "combobox", "name": "정렬", "editable": false, "inForm": true, "formMethod": "post"});
+        assert_eq!(k("Down", 1, &select), (true, true));
+        let radio = json!({"tag": "INPUT", "type": "radio", "role": "radio", "name": "빠른 배송", "editable": false});
+        assert_eq!(k("Right", 1, &radio), (false, true));
+        assert_eq!(k("Space", 1, &radio), (false, true));
+        let number = json!({"tag": "INPUT", "type": "number", "role": "spinbutton", "name": "수량", "editable": true, "inForm": true, "formMethod": ""});
+        assert_eq!(k("Up", 3, &number), (true, true));
+        assert_eq!(k("Down", 1, &next), (false, false));
+        assert_eq!(k("Tab Down", 1, &body), (true, true));
     }
 
     #[test]
