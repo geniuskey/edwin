@@ -198,6 +198,12 @@ pub fn navigation(c: &Chord) -> bool {
     c.modifiers & !SHIFT == 0 && (moves_focus(c) || c.key.key == "Escape")
 }
 
+/// Navigation keys that also change a focused select, radio group, slider
+/// or number field: arrows, Home/End and the Page keys.
+pub fn changes_value(c: &Chord) -> bool {
+    navigation(c) && moves_focus(c) && c.key.key != "Tab"
+}
+
 /// Alt+key triggers a page's access keys.
 pub fn access_key(c: &Chord) -> bool {
     c.modifiers & ALT != 0 && c.key.text.as_deref().is_some_and(|t| t != "\r")
@@ -288,5 +294,10 @@ mod tests {
         assert!(!navigation(&one("e")));
         assert!(!navigation(&one("ctrl+End")));
         assert!(!navigation(&one("Enter")));
+        assert!(changes_value(&one("Down")));
+        assert!(changes_value(&one("shift+End")));
+        assert!(!changes_value(&one("Tab")));
+        assert!(!changes_value(&one("Escape")));
+        assert!(!changes_value(&one("ctrl+Down")));
     }
 }
