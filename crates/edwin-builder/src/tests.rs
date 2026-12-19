@@ -182,6 +182,11 @@ fn invalid_layers_fail_closed() {
     let p = dir.path();
     layer(p, "corp", &format!("{ROOT}\n"));
     layer(p, "lab", "extends: [corp]\nfeatures: {setup: false}");
+    layer(p, "offline", "policy: {allowExternalLlm: false}");
+    layer(p, "open", "policy: {allowCustomEndpoint: false}");
+    let gateway = "llm: {baseUrl: 'https://gateway.example.com/v1', model: test}";
+    layer(p, "team", &format!("extends: [open]\n{gateway}"));
+    assert!(resolve(p, "team").is_ok());
     for bad in [
         "extends: [team]",
         "extends: [corp, corp]",
@@ -201,6 +206,8 @@ fn invalid_layers_fail_closed() {
         "extends: [corp]\nllm: {baseUrl: 'https://other.example.com', model: test}",
         "extends: [corp]\nfeatures: {webTask: true}",
         "features: {recorder: true}",
+        &format!("extends: [offline]\n{gateway}"),
+        &format!("extends: [open, offline]\n{gateway}"),
     ] {
         layer(p, "team", bad);
         assert!(resolve(p, "team").is_err(), "{bad}");

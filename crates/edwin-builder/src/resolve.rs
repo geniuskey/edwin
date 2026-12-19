@@ -224,6 +224,7 @@ pub fn resolve_draft(root: &Path, id: &str, draft: Option<&str>) -> Result<Bundl
             e.features.insert(key, value);
         }
         let p = m.policy;
+        let no_llm = rules.allow_external_llm == Some(false) && e.llm.is_none();
         tighten(
             &mut rules.allow_personal_skills,
             p.allow_personal_skills,
@@ -269,6 +270,11 @@ pub fn resolve_draft(root: &Path, id: &str, draft: Option<&str>) -> Result<Bundl
             ensure!(
                 valid_gateway(&g),
                 "{}: HTTPS 게이트웨이 주소와 모델이 필요합니다 (인증정보·쿼리·프래그먼트 금지)",
+                e.id
+            );
+            ensure!(
+                !no_llm,
+                "{}: 상위 조직에서 게이트웨이 없이 외부 LLM을 금지했습니다",
                 e.id
             );
             ensure!(
