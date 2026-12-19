@@ -246,7 +246,9 @@ impl Context {
         if let Some(e) = self.edition() {
             e.apply(&mut s);
         }
-        let previous = self.settings().llm;
+        let previous = self.settings();
+        s.github_token_origin = previous.github_token_origin;
+        let previous = previous.llm;
         s.llm.key_origin = previous.key_origin.clone();
         if s.llm.key_origin.is_empty()
             && self.stored_llm_key().is_some()
@@ -275,22 +277,68 @@ impl Context {
             .filter(|k| !k.trim().is_empty())
     }
 
-    /// Bind a stored API key saved before keys had an origin to the saved
-    /// base URL. Call once at startup, and only when the settings file was
-    /// read cleanly: defaults from a missing or corrupt file must not decide
-    /// where the key goes. Until then such a key is never sent.
+    fn stored_github_token(&self) -> Option<String> {
+        self.secrets
+            .get(Secret::GitHubToken)
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    /// Bind a stored LLM API key or GitHub token saved before they had an
+    /// origin to the saved base URL. Call once at startup, and only when the
+    /// settings file was read cleanly: defaults from a missing or corrupt
+    /// file must not decide where a secret goes. Until then such an LLM key
+    /// is never sent, and such a GitHub token only to api.github.com.
     pub fn migrate_key_origin(&self) -> std::io::Result<()> {
         let mut s = self.settings();
-        if !s.llm.key_origin.is_empty() || self.stored_llm_key().is_none() {
-            return Ok(());
+        let mut changed = false;
+        if s.llm.key_origin.is_empty()
+            && self.stored_llm_key().is_some()
+            && let Some(o) = origin(&resolve_base(&s.llm).0)
+        {
+            s.llm.key_origin = o;
+            changed = true;
         }
-        match origin(&resolve_base(&s.llm).0) {
-            Some(o) => {
-                s.llm.key_origin = o;
-                self.write_settings(s)
+        if s.github_token_origin.is_empty()
+            && self.stored_github_token().is_some()
+            && let Some(o) = crate::github::token_origin(&s.github_api)
+        {
+            s.github_token_origin = o;
+            changed = true;
+        }
+        if changed {
+            self.write_settings(s)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Store the GitHub token (None or blank deletes it) and bind it to the
+    /// origin of the saved GitHub API URL. Err when that URL is plain http
+    /// on the public internet.
+    pub fn set_github_token(&self, token: Option<&str>) -> Result<(), String> {
+        let mut s = self.settings();
+        match token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => {
+                let bound = crate::github::token_origin(&s.github_api).ok_or_else(|| {
+                    format!(
+                        "GitHub API 주소({})가 https가 아니어서 토큰을 보낼 수 없습니다",
+                        s.github_api.trim()
+                    )
+                })?;
+                self.secrets
+                    .set(Secret::GitHubToken, t)
+                    .map_err(|e| format!("토큰을 저장할 수 없습니다: {e}"))?;
+                s.github_token_origin = bound;
             }
-            None => Ok(()),
+            None => {
+                self.secrets
+                    .delete(Secret::GitHubToken)
+                    .map_err(|e| e.to_string())?;
+                s.github_token_origin.clear();
+            }
         }
+        self.write_settings(s)
+            .map_err(|e| format!("설정을 저장할 수 없습니다: {e}"))
     }
 
     /// Store the LLM API key (None or blank deletes it) and bind it to the
@@ -425,28 +473,34 @@ impl Context {
         Ok(cfg)
     }
 
-    /// The token to use for GitHub, in order: stored in Edwin, environment,
-    /// GitHub CLI.
+    /// The token to use for GitHub, in order: stored in Edwin (only for the
+    /// origin it was saved for), environment (only for github.com), GitHub
+    /// CLI. None when the API URL may not carry a token.
     pub async fn github_token(&self, cancel: &CancellationToken) -> Option<(String, TokenSource)> {
         self.require(Feature::Github).ok()?;
-        if let Some(t) = self
-            .secrets
-            .get(Secret::GitHubToken)
-            .filter(|t| !t.trim().is_empty())
+        let s = self.settings();
+        let here = crate::github::token_origin(&s.github_api)?;
+        let bound = Some(s.github_token_origin.as_str())
+            .filter(|o| !o.is_empty())
+            .unwrap_or(crate::github::DEFAULT_API);
+        if let Some(t) = self.stored_github_token()
+            && bound == here
         {
             return Some((t, TokenSource::Stored));
         }
         if self.preview {
             return None;
         }
-        for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
-            if let Ok(t) = std::env::var(var)
-                && !t.trim().is_empty()
-            {
-                return Some((t, TokenSource::Environment));
+        if here == crate::github::DEFAULT_API {
+            for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+                if let Ok(t) = std::env::var(var)
+                    && !t.trim().is_empty()
+                {
+                    return Some((t, TokenSource::Environment));
+                }
             }
         }
-        let host = crate::github::web_host(&self.settings().github_api);
+        let host = crate::github::web_host(&s.github_api);
         if !GH_HOST.is_match(&host) {
             return None;
         }
@@ -695,6 +749,52 @@ mod tests {
                 .headers
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn github_token_stays_with_its_origin() {
+        let cancel = CancellationToken::new();
+        let mut c = ctx("");
+        c.preview = true;
+        c.set_github_token(Some(" ghp-1 ")).unwrap();
+        assert_eq!(c.settings().github_token_origin, "https://api.github.com");
+        assert_eq!(c.github_token(&cancel).await.unwrap().0, "ghp-1");
+        let mut s = c.settings();
+        s.github_api = "https://evil.example/api/v3".into();
+        s.github_token_origin = "https://evil.example".into();
+        c.save_settings(s).unwrap();
+        assert_eq!(c.settings().github_token_origin, "https://api.github.com");
+        assert!(c.github_token(&cancel).await.is_none());
+
+        let mut s = c.settings();
+        s.github_api = "http://ghe.example.com/api/v3".into();
+        c.save_settings(s).unwrap();
+        assert!(c.set_github_token(Some("ghp-2")).is_err());
+        assert_eq!(c.stored_github_token().as_deref(), Some("ghp-1"));
+        let mut s = c.settings();
+        s.github_api = "https://ghe.example.com/api/v3".into();
+        c.save_settings(s).unwrap();
+        c.set_github_token(Some("ghp-3")).unwrap();
+        assert_eq!(c.settings().github_token_origin, "https://ghe.example.com");
+        assert_eq!(c.github_token(&cancel).await.unwrap().0, "ghp-3");
+        c.set_github_token(None).unwrap();
+        assert_eq!(c.settings().github_token_origin, "");
+        assert!(c.github_token(&cancel).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn unbound_github_token_goes_only_to_github_com_until_migrated() {
+        let cancel = CancellationToken::new();
+        let mut c = ctx("");
+        c.preview = true;
+        let mut s = c.settings();
+        s.github_api = "https://ghe.corp.example/api/v3".into();
+        c.save_settings(s).unwrap();
+        c.secrets.set(Secret::GitHubToken, "ghp-4").unwrap();
+        assert!(c.github_token(&cancel).await.is_none());
+        c.migrate_key_origin().unwrap();
+        assert_eq!(c.settings().github_token_origin, "https://ghe.corp.example");
+        assert_eq!(c.github_token(&cancel).await.unwrap().0, "ghp-4");
     }
 
     #[test]

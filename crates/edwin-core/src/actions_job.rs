@@ -1,6 +1,6 @@
 //! "이번 주에 실패한 Actions를 모아줘": read-only, runs without approval.
 
-use crate::github::GhError;
+use crate::github::{FailedRuns, GhError};
 use crate::jobs::{JobCtx, JobError, JobResultT};
 use crate::model::*;
 use crate::period::Period;
@@ -13,6 +13,13 @@ fn gh_err(e: GhError) -> JobError {
 pub async fn run(jc: &JobCtx, period: Period) -> JobResultT<String> {
     // Account: ask to connect until a token works.
     jc.start_step("account", "GitHub 계정 확인", StepKind::Read);
+    let api = jc.ctx().settings().github_api;
+    if crate::github::token_origin(&api).is_none() {
+        return Err(JobError::Failed(format!(
+            "GitHub API 주소({})가 https가 아니어서 토큰을 보낼 수 없습니다. 설정에서 https 주소로 바꾸세요.",
+            api.trim()
+        )));
+    }
     let mut message = None;
     let (client, login, source) = loop {
         if let Some(m) = message.take() {
@@ -77,7 +84,12 @@ pub async fn run(jc: &JobCtx, period: Period) -> JobResultT<String> {
             s.detail = Some(format!("{done}/{all} 저장소 확인"))
         });
     });
-    let (failures, skipped) = tokio::select! {
+    let FailedRuns {
+        failures,
+        mut skipped,
+        unchecked,
+        limited,
+    } = tokio::select! {
         r = fetch => r.map_err(gh_err)?,
         _ = jc.cancel.cancelled() => return Err(JobError::Cancelled),
     };
@@ -87,21 +99,23 @@ pub async fn run(jc: &JobCtx, period: Period) -> JobResultT<String> {
         names.dedup();
         names.len()
     };
-    let checked = active.len() - skipped.len();
-    jc.end_step(
-        "runs",
-        StepStatus::Done,
-        if skipped.is_empty() {
-            format!("{checked}개 저장소 확인")
-        } else {
-            format!(
-                "{checked}개 저장소 확인 · {}개는 Actions를 읽을 수 없음",
-                skipped.len()
-            )
-        },
-    );
+    let checked = active.len() - skipped.len() - unchecked.len();
+    let limit_note = limited.map(|at| {
+        format!(
+            "요청 한도에 걸려 {}개 저장소는 확인하지 못했습니다 ({at} 이후 다시 시도)",
+            unchecked.len()
+        )
+    });
+    let mut detail = format!("{checked}개 저장소 확인");
+    if !skipped.is_empty() {
+        detail.push_str(&format!(" · {}개는 Actions를 읽을 수 없음", skipped.len()));
+    }
+    if let Some(n) = &limit_note {
+        detail.push_str(&format!(" · {n}"));
+    }
+    jc.end_step("runs", StepStatus::Done, detail);
 
-    let summary = if failures.is_empty() {
+    let mut summary = if failures.is_empty() {
         format!("{label} 실패한 Actions 실행이 없습니다 ({checked}개 저장소 확인)")
     } else {
         format!(
@@ -109,6 +123,14 @@ pub async fn run(jc: &JobCtx, period: Period) -> JobResultT<String> {
             failures.len()
         )
     };
+    if let Some(n) = limit_note {
+        summary.push_str(&format!(" · {n}"));
+    }
+    skipped.extend(
+        unchecked
+            .into_iter()
+            .map(|name| format!("{name} (요청 한도로 확인하지 못함)")),
+    );
     let report = FailuresReport {
         account: login,
         period_label: label,
