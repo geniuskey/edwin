@@ -622,21 +622,14 @@ async fn github_connect(
         .login()
         .await
         .map_err(|e| e.to_string())?;
-    ctx.secrets
-        .set(Secret::GitHubToken, &token)
-        .map_err(|e| format!("토큰을 저장할 수 없습니다: {e}"))?;
+    ctx.set_github_token(Some(&token))?;
     Ok(login)
 }
 
 #[tauri::command]
 fn github_disconnect(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.jobs.context().require(Feature::Github)?;
-    state
-        .jobs
-        .context()
-        .secrets
-        .delete(Secret::GitHubToken)
-        .map_err(|e| e.to_string())
+    state.jobs.context().set_github_token(None)
 }
 
 #[tauri::command]
