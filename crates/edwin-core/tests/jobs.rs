@@ -200,3 +200,87 @@ async fn failed_build_reports_command_and_error() {
     assert!(std::path::Path::new(build.log_path.as_deref().unwrap()).exists());
     std::fs::remove_dir_all(root).ok();
 }
+
+/// An OpenAI-compatible server that answers every request with `reply`.
+async fn fake_llm(reply: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if req.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let body =
+                    serde_json::json!({"choices": [{"message": {"content": reply}}]}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+#[tokio::test]
+async fn rules_run_when_the_llm_finds_nothing() {
+    let root = std::env::temp_dir().join(format!("edwin-jobs-{}", uuid::Uuid::new_v4()));
+    let mut settings = Settings {
+        use_llm: true,
+        // Plain http off the local network: the job stops before any request.
+        github_api: "http://8.8.8.8/api/v3".into(),
+        ..Settings::default()
+    };
+    settings.llm.base_url = fake_llm(r#"{"intent":"unsupported"}"#).await;
+    settings.llm.model = "m".into();
+    let ctx = Arc::new(Context::new(
+        settings,
+        None,
+        Arc::new(MemoryStore::default()),
+        root.join("logs"),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let jobs = JobManager::new(ctx, Arc::new(Chan(tx)));
+    jobs.submit("이번 주에 실패한 GitHub Actions 모아줘");
+    let done = wait_for(&mut rx, |j| j.status.is_finished()).await;
+    assert_eq!(done.interpreted_by, "rules");
+    let step = done.steps.iter().find(|s| s.id == "interpret").unwrap();
+    assert!(
+        step.detail
+            .as_deref()
+            .unwrap()
+            .contains("LLM이 처리할 업무를 찾지 못함"),
+        "{:?}",
+        step.detail
+    );
+    assert!(
+        done.summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("https"),
+        "{:?}",
+        done.summary
+    );
+}

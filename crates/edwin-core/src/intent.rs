@@ -126,6 +126,8 @@ fn has_domain(text: &str) -> bool {
 
 static LAST_DAYS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:최근|지난)\s*(\d{1,3})\s*일").unwrap());
+static LAST_WEEKS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:최근|지난)\s*(\d{1,2})\s*주").unwrap());
 /// "FolderAI를 빌드", "edwin 저장소", "folder-ai 프로젝트의".
 static KOREAN_OBJECT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -214,6 +216,17 @@ pub fn period(text: &str) -> Period {
     {
         return Period::LastDays(n.clamp(1, 400));
     }
+    if let Some(c) = LAST_WEEKS.captures(text)
+        && let Ok(n) = c[1].parse::<u32>()
+    {
+        return Period::LastDays((n * 7).clamp(1, 400));
+    }
+    if compact.contains("일주일") || compact.contains("한주") {
+        return Period::LastDays(7);
+    }
+    if compact.contains("한달") {
+        return Period::LastDays(30);
+    }
     if compact.contains("지난주") || compact.contains("저번주") || compact.contains("전주")
     {
         Period::LastWeek
@@ -293,6 +306,12 @@ mod tests {
         assert_eq!(period("최근 3일간 실패"), Period::LastDays(3));
         assert_eq!(period("오늘 깨진 워크플로"), Period::Today);
         assert_eq!(period("이번 달 실패"), Period::ThisMonth);
+        assert_eq!(period("지난 2주 동안 실패한 Actions"), Period::LastDays(14));
+        assert_eq!(period("최근 2주"), Period::LastDays(14));
+        assert_eq!(period("최근 일주일 실패"), Period::LastDays(7));
+        assert_eq!(period("지난 한 달 실패한 CI"), Period::LastDays(30));
+        assert_eq!(period("최근 한달"), Period::LastDays(30));
+        assert_eq!(period("지난 주 실패"), Period::LastWeek);
     }
 
     #[test]

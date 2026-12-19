@@ -200,7 +200,7 @@ impl JobManager {
                     }
                     Start::Task(intent) => {
                         picked(&jc, &intent);
-                        dispatch(&jc, &request, intent).await
+                        dispatch(&jc, &request, intent, vec![]).await
                     }
                 }
             };
@@ -546,16 +546,19 @@ impl OutputSink<'_> {
     }
 }
 
-async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
+async fn interpret(jc: &JobCtx, request: &str) -> (intent::Interpretation, Vec<Skill>) {
     jc.start_step("interpret", "요청 해석", StepKind::Read);
-    let skills = jc.ctx().skills();
+    let ctx = jc.inner.ctx.clone();
+    let skills = tokio::task::spawn_blocking(move || ctx.skills())
+        .await
+        .unwrap_or_default();
     // A skill's own rules match: no need to ask the LLM.
     if let Some(s) = skill_for_request(request, &skills) {
         let i = intent::Interpretation {
             intent: skill_intent(s),
             by: "rules",
         };
-        return finish_interpret(jc, i, "");
+        return (finish_interpret(jc, i, ""), skills);
     }
     let mut note = String::new();
     if jc.ctx().settings().use_llm
@@ -567,12 +570,17 @@ async fn interpret(jc: &JobCtx, request: &str) -> intent::Interpretation {
             _ = jc.cancel.cancelled() => None,
         };
         match r {
-            Some(Ok(i)) => return finish_interpret(jc, i, &format!(" ({})", cfg.model)),
+            Some(Ok(i)) if i.intent != Intent::Unsupported => {
+                let i = finish_interpret(jc, i, &format!(" ({})", cfg.model));
+                return (i, skills);
+            }
+            Some(Ok(_)) => note = " (LLM이 처리할 업무를 찾지 못함)".into(),
             Some(Err(e)) => note = format!(" (LLM 해석 실패: {e})"),
             None => {}
         }
     }
-    finish_interpret(jc, intent::interpret_with_rules(request), &note)
+    let i = finish_interpret(jc, intent::interpret_with_rules(request), &note);
+    (i, skills)
 }
 
 /// The skill whose rules pick `request`. Agent skills yield to a built-in
@@ -615,12 +623,18 @@ fn picked(jc: &JobCtx, intent: &Intent) {
 }
 
 async fn run(jc: &JobCtx, request: &str) -> JobResultT<String> {
-    let interpretation = interpret(jc, request).await;
+    let (interpretation, skills) = interpret(jc, request).await;
     jc.check_cancel()?;
-    dispatch(jc, request, interpretation.intent).await
+    dispatch(jc, request, interpretation.intent, skills).await
 }
 
-async fn dispatch(jc: &JobCtx, request: &str, intent: Intent) -> JobResultT<String> {
+/// `skills`: the catalog the intent was chosen from.
+async fn dispatch(
+    jc: &JobCtx,
+    request: &str,
+    intent: Intent,
+    skills: Vec<Skill>,
+) -> JobResultT<String> {
     if jc
         .ctx()
         .edition()
@@ -638,9 +652,9 @@ async fn dispatch(jc: &JobCtx, request: &str, intent: Intent) -> JobResultT<Stri
         Intent::ActionsFailures { period } => crate::actions_job::run(jc, period).await,
         Intent::WebTask => crate::browser_job::run(jc, request, None).await,
         Intent::Skill { name, .. } => {
-            let skill = jc
-                .ctx()
-                .skill(&name)
+            let skill = skills
+                .into_iter()
+                .find(|s| s.name == name)
                 .ok_or_else(|| JobError::Failed(format!("스킬 {name}을 찾을 수 없습니다")))?;
             run_skill(jc, request, skill).await
         }
