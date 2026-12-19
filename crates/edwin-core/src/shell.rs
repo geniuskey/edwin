@@ -13,6 +13,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const TAIL_LINES: usize = 120;
+/// Longest output line kept; the rest of a longer one is dropped.
+const MAX_LINE: usize = 64 * 1024;
+/// Output lines read ahead of the log and the caller.
+const QUEUED_LINES: usize = 256;
 /// How long to keep reading after the command exits: a daemon it started
 /// (Gradle, MSBuild nodes) may hold the output pipes open for good.
 const DRAIN: Duration = Duration::from_millis(1500);
@@ -25,6 +29,8 @@ pub enum RunError {
     Timeout,
     #[error("실행할 수 없음: {0}")]
     Spawn(#[from] std::io::Error),
+    #[error("PATH에서 {0}을(를) 찾지 못했습니다")]
+    NotFound(String),
 }
 
 #[derive(Debug, Clone)]
@@ -151,11 +157,11 @@ const CMD_BUILTINS: &[&str] = &[
 /// cmd.exe looks in the current folder before PATH, so a "git.bat" or
 /// "npm.cmd" planted in a repository would run instead of the real tool. A
 /// bare program name becomes its full path from PATH; paths such as
-/// `.\gradlew.bat` and built-ins stay as written. (Not
-/// NoDefaultCurrentDirectoryInExePath: build scripts inherit it and then
-/// cannot start their own `gradlew` or `make.bat`.)
+/// `.\gradlew.bat` and built-ins stay as written. Err: the bare name is not
+/// on PATH. (Not NoDefaultCurrentDirectoryInExePath: build scripts inherit
+/// it and then cannot start their own `gradlew` or `make.bat`.)
 #[cfg(windows)]
-fn resolve_program(cmdline: &str, path: Option<&std::ffi::OsStr>) -> String {
+fn resolve_program(cmdline: &str, path: Option<&std::ffi::OsStr>) -> Result<String, String> {
     let (prog, rest) = match cmdline.split_once(' ') {
         Some((p, r)) => (p, Some(r)),
         None => (cmdline, None),
@@ -164,7 +170,7 @@ fn resolve_program(cmdline: &str, path: Option<&std::ffi::OsStr>) -> String {
         || prog.contains(['\\', '/', ':', '"', '%', '&', '|', '<', '>', '(', ')', '^'])
         || CMD_BUILTINS.iter().any(|b| b.eq_ignore_ascii_case(prog))
     {
-        return cmdline.to_string();
+        return Ok(cmdline.to_string());
     }
     let exts: Vec<String> = std::env::var("PATHEXT")
         .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
@@ -182,7 +188,7 @@ fn resolve_program(cmdline: &str, path: Option<&std::ffi::OsStr>) -> String {
         .map(OsString::from)
         .or_else(|| std::env::var_os("PATH"))
     else {
-        return cmdline.to_string();
+        return Ok(cmdline.to_string());
     };
     let found = std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
@@ -196,16 +202,33 @@ fn resolve_program(cmdline: &str, path: Option<&std::ffi::OsStr>) -> String {
             }
         });
     match (found, rest) {
-        (Some(f), Some(rest)) => format!("\"{}\" {rest}", f.display()),
-        (Some(f), None) => format!("\"{}\"", f.display()),
-        (None, _) => cmdline.to_string(),
+        (Some(f), Some(rest)) => Ok(format!("\"{}\" {rest}", f.display())),
+        (Some(f), None) => Ok(format!("\"{}\"", f.display())),
+        (None, _) => Err(prog.to_string()),
     }
 }
 
-fn shell_command(cmdline: &str, path: Option<&std::ffi::OsStr>) -> Command {
+/// `cmdline` with its program resolved from PATH (Windows). Run in a
+/// folder, a program not on PATH is an error: cmd.exe would run a file of
+/// that name from the folder instead.
+async fn resolve(cmdline: &str, path: Option<OsString>, in_dir: bool) -> Result<String, RunError> {
     #[cfg(windows)]
     {
-        let cmdline = resolve_program(cmdline, path);
+        let line = cmdline.to_string();
+        match tokio::task::spawn_blocking(move || resolve_program(&line, path.as_deref())).await {
+            Ok(Ok(resolved)) => return Ok(resolved),
+            Ok(Err(prog)) if in_dir => return Err(RunError::NotFound(prog)),
+            _ => {}
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (path, in_dir);
+    Ok(cmdline.to_string())
+}
+
+fn shell_command(cmdline: &str) -> Command {
+    #[cfg(windows)]
+    {
         let mut cmd = Command::new("cmd.exe");
         // UTF-8 code page so Korean Windows output is readable.
         cmd.raw_arg(format!("/D /S /C \"chcp 65001>nul & {cmdline}\""));
@@ -214,7 +237,6 @@ fn shell_command(cmdline: &str, path: Option<&std::ffi::OsStr>) -> Command {
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(cmdline);
         cmd.process_group(0);
@@ -326,27 +348,41 @@ async fn kill_tree(child: &mut tokio::process::Child, job: Option<&ProcessJob>) 
     let _ = child.kill().await;
 }
 
-async fn pump(reader: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
+/// Output lines, split at "\n", "\r\n" or a lone "\r" (installers redraw
+/// progress with it), each at most [`MAX_LINE`] bytes.
+async fn pump(reader: impl AsyncRead + Unpin, tx: mpsc::Sender<String>) {
     let mut reader = BufReader::new(reader);
-    let mut buf = Vec::new();
+    let mut line = Vec::new();
+    let mut after_cr = false;
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let line = String::from_utf8_lossy(&buf);
-                // Progress bars redraw with \r: keep the last frame.
-                let line = line
-                    .trim_end_matches(['\r', '\n'])
-                    .rsplit('\r')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                if tx.send(line).is_err() {
-                    break;
+        let mut ready = Vec::new();
+        let n = match reader.fill_buf().await {
+            Ok([]) | Err(_) => break,
+            Ok(buf) => {
+                for &b in buf {
+                    match b {
+                        b'\n' if after_cr => {}
+                        b'\r' | b'\n' => {
+                            ready.push(String::from_utf8_lossy(&line).into_owned());
+                            line.clear();
+                        }
+                        _ if line.len() < MAX_LINE => line.push(b),
+                        _ => {}
+                    }
+                    after_cr = b == b'\r';
                 }
+                buf.len()
+            }
+        };
+        reader.consume(n);
+        for l in ready {
+            if tx.send(l).await.is_err() {
+                return;
             }
         }
+    }
+    if !line.is_empty() {
+        let _ = tx.send(String::from_utf8_lossy(&line).into_owned()).await;
     }
 }
 
@@ -383,7 +419,8 @@ pub async fn run(
     mut on_line: impl FnMut(&str),
 ) -> Result<RunOutput, RunError> {
     let path = opts.env.path();
-    let mut cmd = shell_command(cmdline, path.as_deref());
+    let line = resolve(cmdline, path.clone(), opts.cwd.is_some()).await?;
+    let mut cmd = shell_command(&line);
     if let Some(cwd) = opts.cwd {
         cmd.current_dir(cwd);
     }
@@ -406,7 +443,7 @@ pub async fn run(
 
     let mut child = cmd.spawn()?;
     let job = ProcessJob::assign(&child);
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(QUEUED_LINES);
     let out = child
         .stdout
         .take()
@@ -564,22 +601,39 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn programs_resolve_from_path_only() {
-        let resolved = resolve_program("where git", None);
+        let resolved = resolve_program("where git", None).unwrap();
         assert!(
             resolved.starts_with('"')
                 && resolved
                     .to_ascii_lowercase()
                     .ends_with(r#"\where.exe" git"#)
         );
-        assert_eq!(resolve_program("echo hi", None), "echo hi");
+        assert_eq!(resolve_program("echo hi", None).unwrap(), "echo hi");
         assert_eq!(
-            resolve_program(r".\gradlew.bat build", None),
+            resolve_program(r".\gradlew.bat build", None).unwrap(),
             r".\gradlew.bat build"
         );
         assert_eq!(
             resolve_program("no-such-tool-xyz --v", None),
-            "no-such-tool-xyz --v"
+            Err("no-such-tool-xyz".into())
         );
+    }
+
+    #[tokio::test]
+    async fn output_lines_split_at_carriage_returns_and_are_capped() {
+        let mut input = b"one\r\ntwo\rthree\n\nfour\r".to_vec();
+        input.extend(std::iter::repeat_n(b'x', MAX_LINE + 10));
+        input.extend(b"\nlast");
+        let (tx, mut rx) = mpsc::channel(QUEUED_LINES);
+        pump(&input[..], tx).await;
+        let mut lines = Vec::new();
+        while let Some(l) = rx.recv().await {
+            lines.push(l);
+        }
+        assert_eq!(lines[..5], ["one", "two", "three", "", "four"]);
+        assert_eq!(lines[5].len(), MAX_LINE);
+        assert_eq!(lines[6], "last");
+        assert_eq!(lines.len(), 7);
     }
 
     #[cfg(windows)]
@@ -607,6 +661,12 @@ mod tests {
         );
         let out = run("where cmd", opts(), |_| {}).await.unwrap();
         assert!(!out.tail.contains("planted"), "{}", out.tail);
+        std::fs::write(dir.join("edwin-planted-xyz.bat"), "@echo planted\r\n").unwrap();
+        let r = run("edwin-planted-xyz --version", opts(), |_| {}).await;
+        assert!(
+            matches!(&r, Err(RunError::NotFound(p)) if p == "edwin-planted-xyz"),
+            "{r:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

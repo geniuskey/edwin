@@ -439,8 +439,9 @@ pub fn open_with(
             {
                 use std::os::windows::process::CommandExt;
                 if let Some(wt) = which(&["wt.exe"], path_env) {
+                    // wt splits its arguments at ';' into subcommands.
                     let mut cmd = Command::new(wt);
-                    cmd.arg("-d").arg(dir);
+                    cmd.current_dir(dir).args(["-d", "."]);
                     return spawn(cmd, "Windows 터미널");
                 }
                 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
