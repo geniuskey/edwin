@@ -360,7 +360,7 @@ async function produce(check){
   if(!check){
     const yes=await ask("설치 파일 만들기",`<p><b>${esc(p.installer)}</b></p><p>스킬 ${p.skills.length}개 · ${$("#offline").checked?"WebView2 포함":"기본 설치"}</p>
       ${dirty()?"<p>현재 편집 내용으로 빌드합니다. 원본 설정 파일은 바뀌지 않습니다.</p>":""}
-      ${p.exists?"<p class='error'>같은 이름의 기존 설치 파일을 교체합니다.</p>":""}`,"빌드 시작");
+      ${p.exists?"<p class='error'>같은 이름의 기존 설치 파일은 구성이 같을 때만 교체합니다.</p>":""}`,"빌드 시작");
     if(!yes)return;
   }
   state.busy=true;

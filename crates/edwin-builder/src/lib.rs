@@ -17,10 +17,20 @@ pub fn installer(bundle: &Bundle) -> PathBuf {
     PathBuf::from(format!("dist/Edwin-{}-{}-Setup.exe", e.id, e.version))
 }
 
-// Read the executable straight from NSIS. Do not install it or launch any code.
 pub fn verify(bundle: &Bundle) -> Result<()> {
     let path = installer(bundle);
     ensure!(path.is_file(), "설치 파일이 없습니다: {}", path.display());
+    verify_payload(bundle, &embedded_app(&path)?)?;
+    println!(
+        "{} · 배포판 ID, 설정, 스킬 {}개와 참고 파일이 일치합니다",
+        path.display(),
+        bundle.skills.len()
+    );
+    Ok(())
+}
+
+// Read the executable straight from NSIS. Do not install it or launch any code.
+fn embedded_app(path: &Path) -> Result<Vec<u8>> {
     let mut command = Command::new("7z");
     #[cfg(windows)]
     {
@@ -29,7 +39,7 @@ pub fn verify(bundle: &Bundle) -> Result<()> {
     }
     let out = command
         .args(["x", "-so"])
-        .arg(&path)
+        .arg(path)
         .arg("edwin.exe")
         .output()
         .context("설치 파일 검증에는 PATH에 등록된 7-Zip(7z)이 필요합니다")?;
@@ -38,13 +48,7 @@ pub fn verify(bundle: &Bundle) -> Result<()> {
         "7-Zip에서 설치 파일을 열 수 없습니다: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    verify_payload(bundle, &out.stdout)?;
-    println!(
-        "{} · 배포판 ID, 설정, 스킬 {}개와 참고 파일이 일치합니다",
-        path.display(),
-        bundle.skills.len()
-    );
-    Ok(())
+    Ok(out.stdout)
 }
 
 fn verify_payload(bundle: &Bundle, exe: &[u8]) -> Result<()> {
@@ -75,6 +79,20 @@ pub fn build(bundle: &Bundle, offline: bool, progress: impl Fn(String)) -> Resul
         cli.is_file() && Path::new("src-tauri/tauri.conf.json").exists(),
         "Edwin 저장소 루트에서 pnpm install 후 실행하세요"
     );
+    // The file name only carries the leaf's version, so a parent change must
+    // not silently replace an installer that was already handed out.
+    let dest = installer(bundle);
+    if dest.exists() {
+        embedded_app(&dest)
+            .and_then(|exe| verify_payload(bundle, &exe))
+            .with_context(|| {
+                format!(
+                    "{}: 같은 버전의 기존 설치 파일과 구성이 같은지 확인할 수 없어 덮어쓰지 않습니다. \
+                     구성이 바뀌었다면 version을 올리고, 같은 버전으로 다시 만들려면 기존 파일을 삭제하세요",
+                    dest.display()
+                )
+            })?;
+    }
     let e = &bundle.edition;
     let product = format!("Edwin-{}", e.id);
     let temp = tempfile::tempdir()?;
@@ -103,6 +121,7 @@ pub fn build(bundle: &Bundle, offline: bool, progress: impl Fn(String)) -> Resul
         .arg(cli)
         .args(["build", "--bundles", "nsis", "--config"])
         .arg(config)
+        .args(["--", "--locked"])
         .env("EDWIN_EDITION_FILE", file)
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -131,7 +150,6 @@ pub fn build(bundle: &Bundle, offline: bool, progress: impl Fn(String)) -> Resul
         out.display()
     );
     fs::create_dir_all("dist")?;
-    let dest = installer(bundle);
     let tmp = tempfile::NamedTempFile::new_in("dist")?;
     fs::copy(files[0].path(), tmp.path())?;
     tmp.persist(&dest)?;
