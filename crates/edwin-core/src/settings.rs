@@ -13,6 +13,10 @@ pub struct Settings {
     pub scan_roots: Vec<String>,
     /// GitHub REST base URL; change for GitHub Enterprise Server.
     pub github_api: String,
+    /// Origin ("https://host:port") the stored GitHub token was saved for;
+    /// the token is not sent anywhere else. Empty: https://api.github.com.
+    /// Set by [`crate::Context::set_github_token`].
+    pub github_token_origin: String,
     /// Interpret requests with the LLM when one is configured.
     #[serde(alias = "useClaude")]
     pub use_llm: bool,
@@ -36,6 +40,7 @@ impl Default for Settings {
             hotkey: "Ctrl+Alt+Space".into(),
             scan_roots: vec![],
             github_api: "https://api.github.com".into(),
+            github_token_origin: String::new(),
             use_llm: true,
             llm: LlmSettings::default(),
             hide_on_blur: true,

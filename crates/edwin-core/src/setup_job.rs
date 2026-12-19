@@ -151,6 +151,18 @@ pub async fn run(jc: &JobCtx, repo_hint: Option<String>) -> JobResultT<String> {
     if !approved.iter().any(|id| id == "build") {
         return Ok("도구 준비를 마쳤습니다 (빌드는 승인하지 않아 실행하지 않음)".into());
     }
+    let absent: Vec<&str> = report
+        .tools
+        .iter()
+        .filter(|t| matches!(t.state, ToolState::Missing))
+        .map(|t| t.name.as_str())
+        .collect();
+    if !absent.is_empty() {
+        let why = format!("{}이(가) 설치되지 않아 실행하지 않음", absent.join(", "));
+        jc.add_step(Step::new("build", "빌드", StepKind::Build));
+        jc.end_step("build", StepStatus::Skipped, why.clone());
+        return Ok(format!("도구 준비를 마쳤습니다 (빌드는 {why})"));
+    }
     let (outcome, result) = run_build(jc, &repo, &profile).await;
     report.build = Some(outcome);
     set_report(jc, &report);
@@ -289,17 +301,39 @@ fn install_changes(profile: &Profile, rows: &[ToolCheckRow]) -> Vec<PlannedChang
             if !upgrade && !matches!(row.state, ToolState::Missing) {
                 return None;
             }
-            // Installed but newer than the project allows: a global installer
-            // cannot go back, except for npm-installed package managers.
+            // Installed but above the project's upper bound: upgrading cannot
+            // help. SDKs and runtimes that install side by side get the
+            // required version next to it, npm-installed package managers
+            // switch to the pin, and the rest is left to a version manager.
             let too_new = upgrade
-                && row.found.as_deref().and_then(crate::version::parse_loose).zip(r.constraint.as_ref().and_then(|c| c.min_version())).is_some_and(|(have, min)| have > min);
+                && row
+                    .found
+                    .as_deref()
+                    .and_then(crate::version::parse_loose)
+                    .zip(r.constraint.as_ref())
+                    .is_some_and(|(have, c)| c.excludes_newer(&have));
+            let side_by_side = matches!(r.tool, Tool::DotNet | Tool::Python | Tool::Java);
+            let switch = matches!(r.tool, Tool::Pnpm | Tool::Yarn) && r.pin.is_some();
             let mut plan = tools::install_plan(r.tool, r.constraint.as_ref(), upgrade && !too_new, r.pin.as_deref());
             let action = match (too_new, upgrade) {
+                (true, _) if side_by_side => "추가 설치",
                 (true, _) => "버전 변경",
                 (false, true) => "업그레이드",
                 _ => "설치",
             };
-            if too_new && !(matches!(r.tool, Tool::Pnpm | Tool::Yarn) && r.pin.is_some()) {
+            if too_new && side_by_side && plan.automatic {
+                let mut note = "설치된 버전은 그대로 두고 요구 버전을 함께 설치합니다.".to_string();
+                if r.tool != Tool::DotNet {
+                    note.push_str(&format!(
+                        " 먼저 쓰일 버전은 {}로 정하세요.",
+                        version_manager(r.tool)
+                    ));
+                }
+                if let Some(n) = plan.note.take() {
+                    note = format!("{note} {n}");
+                }
+                plan.note = Some(note);
+            } else if too_new && !switch && !side_by_side {
                 plan = tools::InstallPlan {
                     commands: vec![],
                     automatic: false,
@@ -540,6 +574,7 @@ async fn run_build(jc: &JobCtx, repo: &Path, profile: &Profile) -> (BuildOutcome
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::version::Constraint;
 
     #[test]
     fn toolchain_names() {
@@ -548,6 +583,119 @@ mod tests {
         assert!(!toolchain_listed(l, "1.8"));
         assert!(!toolchain_listed("1.80.1-x86_64-pc-windows-msvc", "1.80"));
         assert!(toolchain_listed("stable-x86_64-pc-windows-msvc", "stable"));
+    }
+
+    fn plan(
+        tool: Tool,
+        constraint: Option<Constraint>,
+        pin: Option<&str>,
+        have: &str,
+    ) -> PlannedChange {
+        let r = Requirement {
+            tool,
+            constraint,
+            sources: vec!["test".into()],
+            pin: pin.map(str::to_string),
+        };
+        let found = Found::Present {
+            version: crate::version::parse_loose(have),
+            raw: have.into(),
+        };
+        let rows = vec![row(&r, found)];
+        let profile = Profile {
+            requirements: vec![r],
+            ..Default::default()
+        };
+        let mut changes = install_changes(&profile, &rows);
+        assert_eq!(changes.len(), 1);
+        changes.remove(0)
+    }
+
+    #[test]
+    fn never_downgrades_a_global_install() {
+        let node = plan(Tool::Node, Constraint::npm("^20"), None, "v22.1.0");
+        assert_eq!(node.action, "버전 변경");
+        assert!(!node.automatic && node.commands.is_empty());
+        assert!(node.description.contains("nvm-windows"));
+        let go = plan(
+            Tool::Go,
+            Constraint::npm("<1.22"),
+            None,
+            "go version go1.23.1",
+        );
+        assert!(!go.automatic && go.commands.is_empty());
+    }
+
+    #[test]
+    fn pinned_package_managers_switch_versions() {
+        for (tool, pkg) in [(Tool::Pnpm, "pnpm"), (Tool::Yarn, "yarn")] {
+            let c = plan(
+                tool,
+                Constraint::pin("1.22.19", false),
+                Some("1.22.19"),
+                "2.4.0",
+            );
+            assert_eq!(c.action, "버전 변경");
+            assert!(c.automatic);
+            assert!(c.commands[0].starts_with(&format!("npm install -g {pkg}@1.22.19")));
+        }
+        let unpinned = plan(Tool::Pnpm, Constraint::npm("<9"), None, "9.1.0");
+        assert!(!unpinned.automatic);
+    }
+
+    #[test]
+    fn side_by_side_tools_install_the_required_version() {
+        let sdk = plan(
+            Tool::DotNet,
+            Constraint::dotnet_sdk("8.0.100", None),
+            None,
+            "9.0.100 [C:\\sdk]",
+        );
+        assert_eq!(sdk.action, "추가 설치");
+        assert!(sdk.automatic);
+        assert!(sdk.description.contains("함께 설치"));
+        let py = plan(
+            Tool::Python,
+            Constraint::pin("3.11", true),
+            None,
+            "Python 3.13.1",
+        );
+        assert_eq!(py.action, "추가 설치");
+        assert!(py.automatic);
+        if cfg!(windows) {
+            assert!(sdk.commands[0].starts_with("winget install --id Microsoft.DotNet.SDK.8 "));
+            assert!(!sdk.commands[0].contains("winget upgrade"));
+            assert!(py.commands[0].contains("Python.Python.3.11 "));
+        }
+    }
+
+    #[test]
+    fn upper_bound_only_requirements() {
+        let sdk = plan(
+            Tool::DotNet,
+            Constraint::npm("<9"),
+            None,
+            "9.0.100 [C:\\sdk]",
+        );
+        assert_eq!(sdk.action, "추가 설치");
+        if cfg!(windows) {
+            assert!(sdk.commands[0].contains("Microsoft.DotNet.SDK.8 "));
+        }
+        let old = plan(
+            Tool::DotNet,
+            Constraint::npm("<6"),
+            None,
+            "9.0.100 [C:\\sdk]",
+        );
+        assert!(!old.automatic && old.commands.is_empty());
+        assert!(old.description.contains("설치 패키지가 없어"));
+        let py = plan(
+            Tool::Python,
+            Constraint::pep440("<3.8"),
+            None,
+            "Python 3.12.0",
+        );
+        assert!(!py.automatic && py.description.contains("설치 패키지가 없어"));
     }
 
     #[test]

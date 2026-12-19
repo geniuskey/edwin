@@ -17,6 +17,10 @@ pub enum GhError {
     Http(u16, String),
     #[error("GitHub에 연결할 수 없습니다: {0}")]
     Network(String),
+    #[error(
+        "{0}에는 GitHub 토큰을 보낼 수 없습니다 (https가 아니거나 설정한 GitHub API 주소가 아님)"
+    )]
+    Refused(String),
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +28,7 @@ pub struct Client {
     http: reqwest::Client,
     api: String,
     token: String,
+    origin: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,9 +69,42 @@ pub enum RepoRuns {
     Skipped(Option<String>),
 }
 
-/// Queried one by one: `status` also takes conclusions, and filtering all
-/// completed runs would hit the API's 1000-result cap on busy repositories.
 const FAILED_CONCLUSIONS: [&str; 3] = ["failure", "timed_out", "startup_failure"];
+
+pub const DEFAULT_API: &str = "https://api.github.com";
+
+/// The origin a token for API base `api` may go to: https, or http on this
+/// PC or the local network (the rule LLM keys follow).
+pub fn token_origin(api: &str) -> Option<String> {
+    reqwest::Url::parse(api.trim())
+        .ok()
+        .filter(crate::llm::may_carry_key)
+        .map(|u| u.origin().ascii_serialization())
+}
+
+/// Failed runs found, and the repositories that could not be checked.
+#[derive(Debug, Default)]
+pub struct FailedRuns {
+    pub failures: Vec<FailedRun>,
+    /// Actions unreadable, with the reason when GitHub gave one.
+    pub skipped: Vec<String>,
+    /// Not checked because the rate limit was hit.
+    pub unchecked: Vec<String>,
+    /// When the rate limit resets ("14:05"), if it was hit.
+    pub limited: Option<String>,
+}
+
+/// `created:A..B` includes B; the period's end does not.
+fn created_filter(since: DateTime<Local>, until: Option<DateTime<Local>>) -> String {
+    let fmt = |t: DateTime<Local>| {
+        t.with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+    };
+    match until {
+        Some(u) => format!("{}..{}", fmt(since), fmt(u - chrono::Duration::seconds(1))),
+        None => format!(">={}", fmt(since)),
+    }
+}
 
 /// The "message" of a GitHub error body ("Resource protected by
 /// organization SAML enforcement..."), or the body itself.
@@ -123,14 +161,29 @@ impl Client {
     pub fn new(http: reqwest::Client, api: &str, token: String) -> Self {
         Self {
             http,
-            api: api.trim_end_matches('/').to_string(),
+            api: api.trim().trim_end_matches('/').to_string(),
             token,
+            origin: token_origin(api),
         }
+    }
+
+    /// The token goes only to the API's own origin, never to another one a
+    /// Link header names.
+    fn may_send_to(&self, url: &str) -> bool {
+        self.origin.is_some()
+            && reqwest::Url::parse(url)
+                .is_ok_and(|u| Some(u.origin().ascii_serialization()) == self.origin)
     }
 
     /// 403 and 429 come back as errors: rate limits as `RateLimited` (after
     /// one short `retry-after` wait), others as `Http`.
     async fn get(&self, url: &str) -> Result<reqwest::Response, GhError> {
+        if !self.may_send_to(url) {
+            let shown = reqwest::Url::parse(url)
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_else(|_| url.to_string());
+            return Err(GhError::Refused(shown));
+        }
         let mut retried = false;
         loop {
             let resp = self
@@ -226,52 +279,47 @@ impl Client {
         since: DateTime<Local>,
         until: Option<DateTime<Local>>,
     ) -> Result<RepoRuns, GhError> {
-        let fmt = |t: DateTime<Local>| {
-            t.with_timezone(&Utc)
-                .to_rfc3339_opts(SecondsFormat::Secs, true)
-        };
-        let created = match until {
-            Some(u) => format!("{}..{}", fmt(since), fmt(u)),
-            None => format!(">={}", fmt(since)),
-        };
+        let created = created_filter(since, until);
         let mut runs: Vec<Run> = Vec::new();
-        for conclusion in FAILED_CONCLUSIONS {
-            let mut url = Some(
-                reqwest::Url::parse_with_params(
-                    &format!("{}/repos/{repo}/actions/runs", self.api),
-                    &[
-                        ("status", conclusion),
-                        ("per_page", "100"),
-                        ("exclude_pull_requests", "true"),
-                        ("created", &created),
-                    ],
-                )
-                .map_err(|e| GhError::Network(e.to_string()))?
-                .to_string(),
-            );
-            while let Some(u) = url.take() {
-                let resp = match self.get(&u).await {
-                    Err(GhError::Http(403, body)) => {
-                        return Ok(RepoRuns::Skipped(Some(api_message(&body))));
-                    }
-                    r => r?,
-                };
-                let status = resp.status().as_u16();
-                if status == 404 || status == 409 {
-                    return Ok(RepoRuns::Skipped(None));
+        let mut url = Some(
+            reqwest::Url::parse_with_params(
+                &format!("{}/repos/{repo}/actions/runs", self.api),
+                &[
+                    ("status", "completed"),
+                    ("per_page", "100"),
+                    ("exclude_pull_requests", "true"),
+                    ("created", &created),
+                ],
+            )
+            .map_err(|e| GhError::Network(e.to_string()))?
+            .to_string(),
+        );
+        while let Some(u) = url.take() {
+            let resp = match self.get(&u).await {
+                Err(GhError::Http(403, body)) => {
+                    return Ok(RepoRuns::Skipped(Some(api_message(&body))));
                 }
-                if !resp.status().is_success() {
-                    return Err(GhError::Http(status, resp.text().await.unwrap_or_default()));
-                }
-                url = next_link(resp.headers());
-                let page: RunsPage = resp
-                    .json()
-                    .await
-                    .map_err(|e| GhError::Network(e.to_string()))?;
-                for r in page.workflow_runs {
-                    if !runs.iter().any(|x| x.id == r.id) {
-                        runs.push(r);
-                    }
+                r => r?,
+            };
+            let status = resp.status().as_u16();
+            if status == 404 || status == 409 {
+                return Ok(RepoRuns::Skipped(None));
+            }
+            if !resp.status().is_success() {
+                return Err(GhError::Http(status, resp.text().await.unwrap_or_default()));
+            }
+            url = next_link(resp.headers());
+            let page: RunsPage = resp
+                .json()
+                .await
+                .map_err(|e| GhError::Network(e.to_string()))?;
+            for r in page.workflow_runs {
+                let failed = r
+                    .conclusion
+                    .as_deref()
+                    .is_some_and(|c| FAILED_CONCLUSIONS.contains(&c));
+                if failed && !runs.iter().any(|x| x.id == r.id) {
+                    runs.push(r);
                 }
             }
         }
@@ -294,14 +342,15 @@ impl Client {
 
     /// Failed runs across `repos`, a few requests at a time. `progress` gets
     /// (done, total) after each repository. A repository that fails is listed
-    /// as skipped with the reason; only sign-in and rate limits stop it all.
+    /// as skipped with the reason; a rate limit stops the rest, which come
+    /// back unchecked; only a rejected sign-in is an error.
     pub async fn failed_runs_all(
         &self,
         repos: &[Repo],
         since: DateTime<Local>,
         until: Option<DateTime<Local>>,
         mut progress: impl FnMut(usize, usize),
-    ) -> Result<(Vec<FailedRun>, Vec<String>), GhError> {
+    ) -> Result<FailedRuns, GhError> {
         let total = repos.len();
         let mut futs = Vec::with_capacity(total);
         for r in repos {
@@ -312,27 +361,39 @@ impl Client {
             });
         }
         let mut stream = futures::stream::iter(futs).buffer_unordered(8);
-        let (mut failures, mut skipped, mut done) = (Vec::new(), Vec::new(), 0);
+        let mut out = FailedRuns::default();
+        let mut done: Vec<String> = Vec::with_capacity(total);
         while let Some((name, res)) = stream.next().await {
-            done += 1;
             match res {
-                Ok(RepoRuns::Runs(r)) => failures.extend(r),
-                Ok(RepoRuns::Skipped(None)) => skipped.push(name),
+                Ok(RepoRuns::Runs(r)) => out.failures.extend(r),
+                Ok(RepoRuns::Skipped(None)) => out.skipped.push(name.clone()),
                 Ok(RepoRuns::Skipped(Some(why))) => {
                     let why: String = why.chars().take(120).collect();
-                    skipped.push(format!("{name} ({why})"));
+                    out.skipped.push(format!("{name} ({why})"));
                 }
-                Err(e @ (GhError::Unauthorized | GhError::RateLimited(_))) => return Err(e),
+                Err(GhError::RateLimited(at)) => {
+                    out.limited = Some(at);
+                    break;
+                }
+                Err(e @ GhError::Unauthorized) => return Err(e),
                 Err(e) => {
                     let why: String = e.to_string().chars().take(120).collect();
-                    skipped.push(format!("{name} ({why})"));
+                    out.skipped.push(format!("{name} ({why})"));
                 }
             }
-            progress(done, total);
+            done.push(name);
+            progress(done.len(), total);
         }
-        failures.sort_by_key(|f| std::cmp::Reverse(f.created_at));
-        skipped.sort();
-        Ok((failures, skipped))
+        out.unchecked = repos
+            .iter()
+            .map(|r| r.full_name.clone())
+            .filter(|n| !done.contains(n))
+            .collect();
+        out.failures
+            .sort_by_key(|f| std::cmp::Reverse(f.created_at));
+        out.skipped.sort();
+        out.unchecked.sort();
+        Ok(out)
     }
 }
 
@@ -362,6 +423,121 @@ mod tests {
             next_link(&h).as_deref(),
             Some("https://api.github.com/user/repos?page=2")
         );
+    }
+
+    #[test]
+    fn token_stays_on_the_api_origin() {
+        let c = |api: &str| Client::new(reqwest::Client::new(), api, "t".into());
+        let gh = c("https://api.github.com/");
+        assert!(gh.may_send_to("https://api.github.com/user/repos?page=2"));
+        assert!(!gh.may_send_to("https://evil.example/user/repos?page=2"));
+        assert!(!gh.may_send_to("http://api.github.com/user"));
+        assert!(
+            !c("http://ghe.corp.example/api/v3").may_send_to("http://ghe.corp.example/api/v3/user")
+        );
+        assert!(c("http://localhost:8080").may_send_to("http://localhost:8080/user"));
+        assert_eq!(
+            token_origin("https://ghe.corp.example/api/v3/").as_deref(),
+            Some("https://ghe.corp.example")
+        );
+        assert_eq!(token_origin("http://8.8.8.8/api/v3"), None);
+        assert_eq!(token_origin("ftp://ghe.corp"), None);
+    }
+
+    #[test]
+    fn created_range_excludes_the_end() {
+        use chrono::TimeZone;
+        let since = Utc
+            .with_ymd_and_hms(2026, 12, 7, 0, 0, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        let until = Utc
+            .with_ymd_and_hms(2026, 12, 14, 0, 0, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(
+            created_filter(since, Some(until)),
+            "2026-12-07T00:00:00Z..2026-12-13T23:59:59Z"
+        );
+        assert_eq!(created_filter(since, None), ">=2026-12-07T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_keeps_what_was_found() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    assert!(
+                        path.contains("status=completed") && path.contains("created="),
+                        "{path}"
+                    );
+                    let runs = r#"{"workflow_runs":[
+                        {"id":1,"name":"CI","head_branch":"main","event":"push","conclusion":"failure","run_number":1,"created_at":"2026-12-08T01:02:03Z","html_url":"u1"},
+                        {"id":2,"name":"CI","head_branch":"main","event":"push","conclusion":"success","run_number":2,"created_at":"2026-12-08T02:02:03Z","html_url":"u2"},
+                        {"id":3,"name":"CI","head_branch":"main","event":"push","conclusion":"timed_out","run_number":3,"created_at":"2026-12-08T03:02:03Z","html_url":"u3"}]}"#;
+                    let resp = if path.starts_with("/repos/me/ok/") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{runs}",
+                            runs.len()
+                        )
+                    } else if path.starts_with("/repos/me/link/") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nLink: <http://evil.invalid/next>; rel=\"next\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{runs}",
+                            runs.len()
+                        )
+                    } else {
+                        let wait = if path.starts_with("/repos/me/limited/") {
+                            300
+                        } else {
+                            3000
+                        };
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                        "HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1700000000\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let client = Client::new(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+            "t".into(),
+        );
+        let repos: Vec<Repo> = ["me/ok", "me/link", "me/limited", "me/late"]
+            .iter()
+            .map(|n| Repo {
+                full_name: n.to_string(),
+                archived: false,
+                disabled: false,
+            })
+            .collect();
+        let found = client
+            .failed_runs_all(
+                &repos,
+                Local::now() - chrono::Duration::days(7),
+                None,
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        let mut numbers: Vec<u64> = found.failures.iter().map(|f| f.run_number).collect();
+        numbers.sort();
+        assert_eq!(numbers, [1, 3]);
+        assert_eq!(found.skipped.len(), 1);
+        assert!(
+            found.skipped[0].starts_with("me/link (http://evil.invalid"),
+            "{:?}",
+            found.skipped
+        );
+        assert_eq!(found.unchecked, ["me/late", "me/limited"]);
+        assert!(found.limited.is_some());
     }
 
     #[test]
