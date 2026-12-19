@@ -408,7 +408,7 @@ pub struct Browser {
 }
 
 /// What a call would do, for the approval gate and the UI.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Preview {
     pub consequential: bool,
     /// Presses Enter or Space outside a search field, or drags: read-only
@@ -420,6 +420,13 @@ pub struct Preview {
     pub host: String,
     /// Host a clicked link leads to, when it is a link.
     pub link_host: String,
+    /// Off-site link, cross-origin frame or unknown target: a site the user
+    /// allowed earlier does not cover it.
+    pub always_ask: bool,
+    /// Tab the action goes to, and what was described there, to check after
+    /// the user took time to approve.
+    pub(crate) tab: String,
+    pub(crate) target: Option<String>,
 }
 
 pub struct Output {
@@ -1211,43 +1218,55 @@ impl Browser {
     pub async fn preview(&mut self, name: &str, input: &Value) -> Preview {
         let tab_id = input.get("tab_id").and_then(Value::as_str);
         let _ = self.sync_tabs().await;
-        let url = self.tab(tab_id).map(|t| t.url.clone()).unwrap_or_default();
+        let (tab, url) = self
+            .tab(tab_id)
+            .map(|t| (t.tab_id.clone(), t.url.clone()))
+            .unwrap_or_default();
         let host = reqwest::Url::parse(&url)
             .ok()
             .filter(|u| matches!(u.scheme(), "http" | "https"))
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default();
         let mut p = Preview {
-            consequential: false,
-            activates: false,
             what: describe_call(name, input),
-            link_host: String::new(),
             url,
             host,
+            tab,
+            ..Default::default()
         };
         match name {
             "left_click" | "double_click" | "triple_click" | "middle_click" => {
-                if let Some(d) = self.describe_target(tab_id, &input["target"]).await {
-                    p.what = format!(
-                        "{} ‘{}’ 클릭",
-                        role_ko(d["role"].as_str().unwrap_or("")),
-                        d["name"].as_str().unwrap_or("")
-                    );
-                    let hit = self.hit_target(tab_id, &input["target"]).await;
-                    p.consequential = click_is_consequential(&d)
-                        || hit.as_ref().is_some_and(click_is_consequential);
-                    p.link_host = link_host(&p.url, &d);
+                match self.describe_target(tab_id, &input["target"]).await {
+                    Some(d) => {
+                        p.what = format!(
+                            "{} ‘{}’ 클릭",
+                            role_ko(d["role"].as_str().unwrap_or("")),
+                            d["name"].as_str().unwrap_or("")
+                        );
+                        let hit = self.hit_target(tab_id, &input["target"]).await;
+                        p.consequential = click_is_consequential(&d)
+                            || hit.as_ref().is_some_and(click_is_consequential);
+                        p.link_host = link_host(&p.url, &d);
+                        p.always_ask = d["opaque"] == json!(true)
+                            || hit.as_ref().is_some_and(|h| h["opaque"] == json!(true))
+                            || (!p.link_host.is_empty() && p.link_host != p.host);
+                        p.target = Some(fingerprint(&d));
+                    }
+                    // The page did not say what is there: ask.
+                    None => (p.consequential, p.always_ask) = (true, true),
                 }
             }
             "form_input" => {
                 let d = self.describe_target(tab_id, &input["target"]).await;
                 (p.consequential, p.activates) = form_input_risk(d.as_ref());
+                p.always_ask = d.as_ref().is_none_or(|d| d["opaque"] == json!(true));
                 if let Some(d) = d {
                     p.what = format!(
                         "{} ‘{}’ 입력",
                         role_ko(d["role"].as_str().unwrap_or("")),
                         d["name"].as_str().unwrap_or("")
                     );
+                    p.target = Some(fingerprint(&d));
                 }
             }
             "left_click_drag" => {
@@ -1265,19 +1284,23 @@ impl Browser {
                             || hits.iter().flatten().any(click_is_consequential)
                             || drag_is_click(&input["from"], &input["target"])
                     }
-                    _ => true,
+                    _ => {
+                        p.always_ask = true;
+                        true
+                    }
                 };
             }
             "key" => {
                 if let Ok(seq) = keys::parse_sequence(input["text"].as_str().unwrap_or_default())
                     && !seq.iter().all(keys::navigation)
                 {
-                    let d = self
-                        .js(tab_id, "__edwin.describeFocused()")
-                        .await
-                        .unwrap_or(Value::Null);
+                    let Ok(d) = self.js(tab_id, "__edwin.describeFocused()").await else {
+                        (p.consequential, p.activates, p.always_ask) = (true, true, true);
+                        return p;
+                    };
                     let repeat = input.get("repeat").and_then(Value::as_u64).unwrap_or(1);
                     (p.consequential, p.activates) = key_risk(&seq, repeat, &d);
+                    p.always_ask = d["opaque"] == json!(true);
                     if !d.is_null() {
                         p.what = format!(
                             "‘{}’에서 {} 키",
@@ -1285,11 +1308,45 @@ impl Browser {
                             input["text"].as_str().unwrap_or("Enter")
                         );
                     }
+                    p.target = Some(fingerprint(&d));
                 }
             }
             _ => {}
         }
         p
+    }
+
+    /// Err when the tab, page or target `p` described changed while the user
+    /// was deciding: the approval was for what they saw.
+    pub async fn still_as_previewed(
+        &mut self,
+        p: &Preview,
+        name: &str,
+        input: &Value,
+    ) -> Result<(), String> {
+        let tab_id = input.get("tab_id").and_then(Value::as_str);
+        let _ = self.sync_tabs().await;
+        let (tab, url) = self
+            .tab(tab_id)
+            .map(|t| (t.tab_id.clone(), t.url.clone()))
+            .unwrap_or_default();
+        if tab != p.tab {
+            return Err("the active tab changed".into());
+        }
+        if without_fragment(&url) != without_fragment(&p.url) {
+            return Err(format!("the page moved to {url}"));
+        }
+        let Some(before) = &p.target else {
+            return Ok(());
+        };
+        let now = match name {
+            "key" => self.js(tab_id, "__edwin.describeFocused()").await.ok(),
+            _ => self.describe_target(tab_id, &input["target"]).await,
+        };
+        match now {
+            Some(d) if fingerprint(&d) == *before => Ok(()),
+            _ => Err("the element it was aimed at changed".into()),
+        }
     }
 
     async fn describe_target(&mut self, tab_id: Option<&str>, target: &Value) -> Option<Value> {
@@ -1498,7 +1555,23 @@ impl Browser {
                 };
                 self.mouse(tab_id, "mouseMoved", (x, y), "none", 0, mods)
                     .await?;
+                // Later clicks of a double or triple click must land on what
+                // the first did: a click may render a "pay" button in place.
+                let under = async |b: &mut Self| {
+                    b.at_point(tab_id, x, y, "describeAt")
+                        .await
+                        .ok()
+                        .map(|d| fingerprint(&d))
+                };
+                let first = if clicks > 1 { under(self).await } else { None };
                 for n in 1..=clicks {
+                    if n > 1 && (first.is_none() || under(self).await != first) {
+                        self.settle(tab_id, Duration::from_secs(10)).await;
+                        bail!(
+                            "Error: The page changed under the pointer after click {} of {clicks}, so Edwin did not click again. Take a screenshot and decide again.",
+                            n - 1
+                        );
+                    }
                     self.mouse(tab_id, "mousePressed", (x, y), button, n, mods)
                         .await?;
                     self.mouse(tab_id, "mouseReleased", (x, y), button, n, mods)
@@ -1908,7 +1981,16 @@ pub fn is_tab_management(name: &str) -> bool {
 
 static RISKY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(보내기|보냄|전송|송금|이체|제출|저장|삭제|제거|결제|구매|구입|주문|구독|가입|등록|게시|발행|올리기|업로드|확정|승인|동의|신청|예약|공유|초대|탈퇴|해지|취소\s*요청|주문\s*취소|예약\s*취소|댓글|답장|답글|\bsend\b|submit|\bsave\b|delete|remove|\bpay\b|payment|purchase|\bbuy\b|place order|checkout|subscribe|sign ?up|register|\bpost\b|publish|upload|confirm|approve|\bagree\b|accept|\bapply\b|\bbook\b|\bshare\b|invite|transfer|\bmerge\b|comment|reply|tweet|deactivate|close issue|\bcreate\b)",
+        r"(?i)(보내기|보냄|전송|송금|이체|제출|저장|삭제|제거|결제|구매|구입|주문|구독|가입|등록|게시|발행|올리기|업로드|확정|승인|동의|신청|예약|공유|초대|탈퇴|해지|취소\s*요청|주문\s*취소|예약\s*취소|댓글|답장|답글|변경|수정|적용|확인|\bsend\b|submit|\bsave\b|delete|remove|\bpay\b|payment|purchase|\bbuy\b|place order|checkout|subscribe|sign ?up|register|\bpost\b|publish|upload|confirm|approve|\bagree\b|accept|\bapply\b|\bbook\b|\bshare\b|invite|transfer|\bmerge\b|comment|reply|tweet|deactivate|close issue|\bcreate\b|update|\bchange\b|\bok\b)",
+    )
+    .unwrap()
+});
+
+/// Link text that acts even when the link has an address: script handlers
+/// often run on such links and keep the href as a fallback.
+static RISKY_LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)((삭제|제거|탈퇴|해지|결제|구매|송금|이체|전송|승인|확정)(하기)?\s*$|^\s*(delete|remove|pay|purchase|buy|checkout|send|transfer|approve|confirm|deactivate|unsubscribe)\b)",
     )
     .unwrap()
 });
@@ -1941,9 +2023,10 @@ fn click_is_consequential(d: &Value) -> bool {
     if d["opaque"] == json!(true) || !matches!(method, "" | "get") {
         return true;
     }
-    // Plain links only navigate: their address tells, not their text.
+    // Plain links only navigate: their address tells, unless the text names
+    // an action a script may run instead.
     if let Some(href) = real_href(d) {
-        return RISKY_HREF.is_match(href);
+        return RISKY_HREF.is_match(href) || RISKY_LINK.is_match(name);
     }
     if RISKY.is_match(name) || RISKY.is_match(d["hosts"].as_str().unwrap_or_default()) {
         return true;
@@ -1967,12 +2050,21 @@ fn link_host(page: &str, d: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// What identifies a described element across two looks at the page.
+fn fingerprint(d: &Value) -> String {
+    format!("{}|{}|{}|{}", d["tag"], d["role"], d["name"], d["href"])
+}
+
+fn without_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(u, _)| u)
+}
+
 /// A `form_input` call on `d`: (consequential, activates). Setting a text
 /// field is like typing; checking, choosing or sliding fires the page's
 /// change handlers.
 fn form_input_risk(d: Option<&Value>) -> (bool, bool) {
     let Some(d) = d else {
-        return (false, true);
+        return (true, true);
     };
     if d["opaque"] == json!(true) {
         return (true, true);
@@ -1990,32 +2082,40 @@ fn form_input_risk(d: Option<&Value>) -> (bool, bool) {
     )
 }
 
+static CHAT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(메시지|댓글|답장|답글|채팅|message|comment|reply|chat)").unwrap()
+});
+
 fn enter_is_consequential(d: &Value) -> bool {
     if d["editable"] != json!(true) {
         // Enter on a focused button activates it.
         return click_is_consequential(d);
     }
-    let name = d["name"].as_str().unwrap_or_default();
-    if d["searchy"] == json!(true) || d["formSearch"] == json!(true) {
-        return false;
-    }
     if d["multiline"] == json!(true) {
         // Chat boxes send on Enter.
         return true;
     }
-    // A form without a method is often sent by script as a POST.
-    if d["inForm"] == json!(true) && !matches!(d["formMethod"].as_str(), Some("get" | "dialog")) {
+    if d["inForm"] == json!(true) && d["formMethod"] == "post" {
         return true;
     }
-    Regex::new(r"(?i)(메시지|댓글|답장|답글|채팅|message|comment|reply|chat)")
-        .unwrap()
-        .is_match(name)
+    // A box labeled for messages sends, even when its label also says
+    // "search" ("Message #search-team"); only a real search field does not.
+    let real_search = d["type"] == "search" || d["role"] == "searchbox";
+    if CHAT.is_match(d["name"].as_str().unwrap_or_default()) && !real_search {
+        return true;
+    }
+    if d["searchy"] == json!(true) || d["formSearch"] == json!(true) {
+        return false;
+    }
+    // A form without a method is often sent by script as a POST.
+    d["inForm"] == json!(true) && !matches!(d["formMethod"].as_str(), Some("get" | "dialog"))
 }
 
 /// A text field whose Enter only searches or filters (a GET form).
 fn is_search_field(d: &Value) -> bool {
     d["editable"] == json!(true)
         && d["multiline"] != json!(true)
+        && d["formMethod"] != "post"
         && (d["searchy"] == json!(true)
             || d["formSearch"] == json!(true)
             || (d["inForm"] == json!(true) && d["formMethod"] == "get"))
@@ -2266,6 +2366,35 @@ mod tests {
         assert!(click_is_consequential(
             &json!({"role": "button", "name": "Create issue"})
         ));
+        for name in [
+            "변경",
+            "수정 완료",
+            "설정 적용",
+            "확인",
+            "OK",
+            "Update profile",
+        ] {
+            let b = json!({"role": "button", "name": name});
+            assert!(click_is_consequential(&b), "{name}");
+        }
+        // Script-run links keep an href as a fallback.
+        for name in ["삭제", "계정 삭제", "결제하기", "Delete", "Buy now"] {
+            let l = json!({"role": "link", "name": name, "href": "/item/1"});
+            assert!(click_is_consequential(&l), "{name}");
+        }
+    }
+
+    #[test]
+    fn fingerprints_ignore_position_only() {
+        let a = json!({"tag": "BUTTON", "role": "button", "name": "다음", "x": 1});
+        let b = json!({"tag": "BUTTON", "role": "button", "name": "다음", "x": 9});
+        let pay = json!({"tag": "BUTTON", "role": "button", "name": "결제하기"});
+        assert_eq!(fingerprint(&a), fingerprint(&b));
+        assert_ne!(fingerprint(&a), fingerprint(&pay));
+        assert_eq!(
+            without_fragment("https://a.example/x?q=1#top"),
+            "https://a.example/x?q=1"
+        );
     }
 
     #[test]
@@ -2287,6 +2416,16 @@ mod tests {
         let get = json!({"editable": true, "multiline": false, "inForm": true, "formMethod": "get", "name": "도시"});
         assert!(!enter_is_consequential(&get));
         assert!(is_search_field(&get));
+        // A search-like label does not make a chat box or a POST form a search.
+        let team = json!({"editable": true, "multiline": false, "searchy": true, "name": "Message #search-team"});
+        assert!(enter_is_consequential(&team));
+        let real = json!({"editable": true, "multiline": false, "searchy": true, "type": "search", "name": "Search messages"});
+        assert!(!enter_is_consequential(&real));
+        let post = json!({"editable": true, "multiline": false, "searchy": true, "inForm": true, "formMethod": "post", "name": "query"});
+        assert!(enter_is_consequential(&post));
+        assert!(!is_search_field(&post));
+        let area = json!({"editable": true, "multiline": true, "searchy": true, "name": "query"});
+        assert!(enter_is_consequential(&area));
     }
 
     #[test]
@@ -2304,7 +2443,7 @@ mod tests {
         assert_eq!(form_input_risk(Some(&radio)), (false, true));
         let range = json!({"editable": true, "tag": "INPUT", "type": "range", "name": "가격"});
         assert_eq!(form_input_risk(Some(&range)), (false, true));
-        assert_eq!(form_input_risk(None), (false, true));
+        assert_eq!(form_input_risk(None), (true, true));
     }
 
     #[test]

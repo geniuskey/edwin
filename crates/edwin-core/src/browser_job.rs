@@ -429,11 +429,16 @@ async fn browser_action(
             let answer = jc
                 .ask(Prompt::ConfirmAction {
                     message: format!(
-                        "{}에서 이 동작을 실행할까요?",
+                        "{}에서 이 동작을 실행할까요?{}",
                         if preview.host.is_empty() {
                             "현재 페이지"
                         } else {
                             &preview.host
+                        },
+                        if !preview.link_host.is_empty() && preview.link_host != preview.host {
+                            format!(" {}(으)로 이동합니다.", preview.link_host)
+                        } else {
+                            String::new()
                         }
                     ),
                     action: title.clone(),
@@ -457,6 +462,16 @@ async fn browser_action(
                         "승인됨"
                     };
                     jc.step(&step_id, |s| s.detail = Some(note.into()));
+                    if let Err(why) = browser.still_as_previewed(&preview, name, input).await {
+                        jc.end_step(&step_id, StepStatus::Skipped, "승인 후 페이지가 바뀜");
+                        return Ok(ActionResult {
+                            text: format!(
+                                "Error: {why} while the user was approving, so \"{title}\" was not performed. Re-read the page; if it is still needed, call it again and the user will be asked again."
+                            ),
+                            images: vec![],
+                            ok: false,
+                        });
+                    }
                 }
                 _ => {
                     jc.end_step(&step_id, StepStatus::Skipped, "사용자가 거절함");
@@ -725,7 +740,7 @@ fn gate(
                 && (preview.link_host.is_empty() || s.site_allowed(&preview.link_host))
         }
         None => true,
-    };
+    } && !preview.always_ask;
     if remember && allowed_sites.contains(&preview.host) {
         Gate::Run
     } else {
@@ -906,7 +921,7 @@ mod tests {
             what: "버튼 ‘보내기’ 클릭".into(),
             url: format!("https://{host}/"),
             host: host.into(),
-            link_host: String::new(),
+            ..Default::default()
         }
     }
 
@@ -1092,6 +1107,32 @@ mod tests {
             Gate::Confirm { remember: false }
         );
         assert_eq!(g("left_click", &mut link("corp.com"), &ro), Gate::Run);
+    }
+
+    #[test]
+    fn allowed_site_covers_only_its_own_actions() {
+        let mut sites = BTreeSet::new();
+        sites.insert("forum.com".to_string());
+        let mut same = preview(true, "forum.com");
+        assert_eq!(
+            gate("left_click", &json!({}), &mut same, None, &sites),
+            Gate::Run
+        );
+        let mut off_site = preview(true, "forum.com");
+        off_site.link_host = "bank.com".into();
+        off_site.always_ask = true;
+        assert_eq!(
+            gate("left_click", &json!({}), &mut off_site, None, &sites),
+            Gate::Confirm { remember: false }
+        );
+        // An unknown target is still refused by a read-only skill.
+        let ro = skill("  sites: [forum.com]\n");
+        let mut unknown = preview(true, "forum.com");
+        unknown.always_ask = true;
+        assert!(matches!(
+            gate("left_click", &json!({}), &mut unknown, Some(&ro), &sites),
+            Gate::Refuse(_)
+        ));
     }
 
     #[test]

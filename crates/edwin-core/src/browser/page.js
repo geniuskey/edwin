@@ -300,7 +300,8 @@
       inForm: !!form,
       // "" when the form names no method: scripts often send it as a POST.
       formMethod: method,
-      formSearch: form ? !!closest(form, "[role=search]") || !!form.querySelector("input[type=search]") || (method !== "post" && !form.querySelector("input[type=password], textarea") && [...form.querySelectorAll("input")].some((i) => TEXT_LIKE((i.type || "").toLowerCase()) && searchy(i))) : false,
+      // A POST form is never "just a search", whatever fields it holds.
+      formSearch: form && method !== "post" ? !!closest(form, "[role=search]") || !!form.querySelector("input[type=search]") || (!form.querySelector("input[type=password], textarea") && [...form.querySelectorAll("input")].some((i) => TEXT_LIKE((i.type || "").toLowerCase()) && searchy(i))) : false,
       isSubmit: submits(target) && (target.tagName !== "BUTTON" || !!(target.form || closest(target, "form"))),
       searchy: searchy(el),
     };

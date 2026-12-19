@@ -357,6 +357,9 @@ impl Condition {
         {
             return Err("env에는 name이 필요합니다".into());
         }
+        if let Some(f) = &self.file {
+            validate_local_file(f)?;
+        }
         for c in &self.any {
             c.validate_desktop()?;
         }
@@ -384,6 +387,44 @@ impl Condition {
 }
 
 /// A regular expression Edwin evaluates itself (desktop guides).
+const FILE_VARS: [&str; 9] = [
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+];
+
+/// A `file` condition is probed every tick, so a shared guide must not point
+/// it at a network share or fold other environment variables into the path.
+fn validate_local_file(f: &str) -> Result<(), String> {
+    let parts: Vec<&str> = f.split('%').collect();
+    if parts.len().is_multiple_of(2) {
+        return Err(format!("file의 %가 짝이 맞지 않습니다: {f}"));
+    }
+    for var in parts.iter().skip(1).step_by(2) {
+        if !FILE_VARS.contains(&var.to_ascii_uppercase().as_str()) {
+            return Err(format!(
+                "file에 쓸 수 없는 변수입니다: %{var}% (가능: {})",
+                FILE_VARS.join(", ")
+            ));
+        }
+    }
+    let b = f.as_bytes();
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    if !drive && !(f.starts_with('%') && parts.len() > 1) {
+        return Err(format!(
+            "file은 C:\\ 같은 드라이브 경로나 %USERPROFILE% 같은 폴더 변수로 시작해야 합니다: {f}"
+        ));
+    }
+    Ok(())
+}
+
 fn rust_regex(re: &str, what: &str) -> Result<(), String> {
     Regex::new(re)
         .map(|_| ())
@@ -513,7 +554,8 @@ mod tests {
         };
         desktop(
             r#"{"title":"a","open":"terminal","target":{"window":{"class":"Shell_TrayWnd"},"automationId":"StartButton","controlType":"button","name":"^(시작|Start)$"},
-                "done":{"any":[{"active":{"process":"WindowsTerminal"}},{"onPath":"node"},{"env":{"name":"JAVA_HOME"}}]}}"#,
+                "done":{"any":[{"active":{"process":"WindowsTerminal"}},{"onPath":"node"},{"env":{"name":"JAVA_HOME"}},
+                    {"file":"%UserProfile%\\.claude\\settings.json"},{"file":"C:/tools/x"}]}}"#,
         )
         .unwrap();
         for bad in [
@@ -526,6 +568,12 @@ mod tests {
             r#"{"title":"a","done":{"active":{"title":"("}}}"#,
             r#"{"title":"a","done":{"process":"C:/x/a.exe"}}"#,
             r#"{"title":"a","done":{"not":{}}}"#,
+            r#"{"title":"a","done":{"file":"\\\\host\\share\\x"}}"#,
+            r#"{"title":"a","done":{"file":"//host/share/x"}}"#,
+            r#"{"title":"a","done":{"file":"%USERPROFILE%\\%GITHUB_TOKEN%"}}"#,
+            r#"{"title":"a","done":{"file":"%HOMESHARE%\\x"}}"#,
+            r#"{"title":"a","done":{"file":"%USERPROFILE\\x"}}"#,
+            r#"{"title":"a","skip":{"any":[{"file":"x\\y"}]}}"#,
         ] {
             assert!(desktop(bad).is_err(), "{bad}");
         }

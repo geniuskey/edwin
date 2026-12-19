@@ -535,7 +535,14 @@ mod win {
         }
 
         fn file_exists(&mut self, path: &str) -> bool {
-            std::path::Path::new(&expand(path)).exists()
+            use std::path::{Component, Prefix};
+            let path = expand(path);
+            let path = std::path::Path::new(&path);
+            let local = matches!(
+                path.components().next(),
+                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            );
+            local && path.exists()
         }
 
         fn element(&mut self, window: &Win, t: &Target) -> Option<ScreenRect> {
