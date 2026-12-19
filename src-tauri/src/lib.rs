@@ -7,6 +7,7 @@ mod update;
 use edwin_core::CancellationToken;
 use edwin_core::context::TokenSource;
 use edwin_core::edition::{Bundle, Edition, Feature};
+use edwin_core::guide::Surface;
 use edwin_core::launcher::{OpenWith, RepoHit, RepoIndex, UsageLog};
 use edwin_core::model::{DesktopGuideView, Job, JobStatus, Response};
 use edwin_core::settings::{KeyringStore, Secret, Settings};
@@ -57,8 +58,12 @@ fn launcher_visible(app: &AppHandle) -> bool {
 }
 
 impl EventSink for TauriSink {
+    /// The overlay comes down when its own job finishes (see `job_updated`),
+    /// never because another guide ended.
     fn desktop_guide(&self, view: Option<&DesktopGuideView>) {
-        overlay::update(&self.app, view);
+        if let Some(v) = view {
+            overlay::update(&self.app, v);
+        }
     }
 
     fn jobs_removed(&self, ids: &[String]) {
@@ -67,6 +72,9 @@ impl EventSink for TauriSink {
 
     fn job_updated(&self, job: &Job, previous: JobStatus) {
         let _ = self.app.emit("job-updated", job);
+        if job.status.is_finished() {
+            overlay::close(&self.app, &job.id);
+        }
         if job.status == previous {
             return;
         }
@@ -399,10 +407,24 @@ fn save_recording(
 }
 
 #[tauri::command]
-async fn start_guide(state: tauri::State<'_, AppState>, id: String) -> Result<String, String> {
+async fn start_guide(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<String, String> {
     let _idle = state.updates.allow_work()?;
     let job = state.jobs.submit_guide(&id)?;
     state.skills.record(&id);
+    // A desktop guide is drawn over Windows: get out of its way.
+    if state
+        .jobs
+        .context()
+        .skill(&id)
+        .and_then(|s| s.guide)
+        .is_some_and(|g| g.surface == Surface::Desktop)
+    {
+        hide_launcher(&app);
+    }
     Ok(job)
 }
 
@@ -1138,5 +1160,27 @@ mod tests {
         assert_eq!(fit_height(420.0, 30.0), MIN_HEIGHT);
         assert_eq!(fit_height(f64::NAN, 900.0), MIN_HEIGHT);
         assert_eq!(fit_height(420.0, f64::INFINITY), 420.0);
+    }
+
+    /// A command left out of build.rs or the capabilities is refused at run time.
+    #[test]
+    fn each_command_is_granted_to_its_own_windows() {
+        let src = include_str!("lib.rs");
+        let list = &src[src.find("generate_handler![").unwrap()..];
+        let list = &list["generate_handler![".len()..list.find(']').unwrap()];
+        let build = include_str!("../build.rs");
+        let main = include_str!("../capabilities/default.json");
+        let guide = include_str!("../capabilities/guide.json");
+        let cmds = list.split(',').map(str::trim).filter(|c| !c.is_empty());
+        for cmd in cmds.filter_map(|c| c.rsplit("::").next()) {
+            assert!(build.contains(&format!("\"{cmd}\"")), "{cmd}");
+            let allow = format!("\"allow-{}\"", cmd.replace('_', "-"));
+            let (own, other) = if cmd.starts_with("desktop_guide_") {
+                (guide, main)
+            } else {
+                (main, guide)
+            };
+            assert!(own.contains(&allow) && !other.contains(&allow), "{cmd}");
+        }
     }
 }

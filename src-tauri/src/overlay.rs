@@ -31,23 +31,36 @@ pub struct Overlay {
 }
 
 /// Called by the job sink from any thread.
-pub fn update(app: &AppHandle, view: Option<&DesktopGuideView>) {
+pub fn update(app: &AppHandle, view: &DesktopGuideView) {
     let Some(st) = app.try_state::<Mutex<Overlay>>() else {
         return;
     };
     {
         let mut o = st.lock().unwrap();
-        let fresh = match (&o.view, view) {
-            (Some(a), Some(b)) => a.job_id != b.job_id || a.idx != b.idx,
-            _ => true,
-        };
-        if fresh {
+        if o.view
+            .as_ref()
+            .is_none_or(|a| a.job_id != view.job_id || a.idx != view.idx)
+        {
             o.moved = false;
         }
-        o.view = view.cloned();
+        o.view = Some(view.clone());
     }
-    if let Some(v) = view {
-        let _ = app.emit_to(BUBBLE, EVENT, v);
+    let _ = app.emit_to(BUBBLE, EVENT, view);
+    relayout(app);
+}
+
+/// Take the overlay down if it shows `job_id`'s guide; another guide's stays.
+pub fn close(app: &AppHandle, job_id: &str) {
+    let Some(st) = app.try_state::<Mutex<Overlay>>() else {
+        return;
+    };
+    {
+        let mut o = st.lock().unwrap();
+        if o.view.as_ref().is_none_or(|v| v.job_id != job_id) {
+            return;
+        }
+        o.view = None;
+        o.moved = false;
     }
     relayout(app);
 }

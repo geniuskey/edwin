@@ -5,12 +5,18 @@
 
 use super::{Condition, EnvCheck, GuideStep, Target, Targets, WindowSel};
 use crate::model::ScreenRect;
+use regex::Regex;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
 
 /// Programs a guide may open with `open`: name, button label, file, arguments.
-/// Guides are data, so they cannot start anything else.
+/// Guides are data, so they cannot start anything else. Files are opened
+/// from the Windows folders they ship in, never looked up on PATH.
 pub const LAUNCHERS: &[(&str, &str, &str, &str)] = &[
     ("terminal", "터미널 열어 주기", "wt.exe", ""),
-    ("powershell", "PowerShell 열어 주기", "powershell.exe", ""),
+    ("powershell", "PowerShell 열어 주기", POWERSHELL, ""),
     (
         "env-vars",
         "환경 변수 창 열어 주기",
@@ -99,6 +105,22 @@ fn same_program(name: &str, wanted: &str) -> bool {
     strip(name) == strip(wanted)
 }
 
+/// A guide's case-insensitive pattern, compiled once: checks run several
+/// times a second.
+fn pattern(p: &str) -> Option<Regex> {
+    static CACHE: LazyLock<Mutex<HashMap<String, Option<Regex>>>> = LazyLock::new(Default::default);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(r) = cache.get(p) {
+        return r.clone();
+    }
+    let r = regex::RegexBuilder::new(p)
+        .case_insensitive(true)
+        .build()
+        .ok();
+    cache.insert(p.to_string(), r.clone());
+    r
+}
+
 /// A shown top-level window.
 #[derive(Debug, Clone)]
 pub struct Win {
@@ -116,12 +138,10 @@ impl WindowSel {
             .as_deref()
             .is_none_or(|p| same_program(&w.process, p))
             && self.class.as_deref().is_none_or(|c| w.class == c)
-            && self.title.as_deref().is_none_or(|t| {
-                regex::RegexBuilder::new(t)
-                    .case_insensitive(true)
-                    .build()
-                    .is_ok_and(|r| r.is_match(&w.title))
-            })
+            && self
+                .title
+                .as_deref()
+                .is_none_or(|t| pattern(t).is_some_and(|r| r.is_match(&w.title)))
     }
 }
 
@@ -247,13 +267,14 @@ pub fn launch(_name: &str) -> Result<(), String> {
 mod win {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
     use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -271,14 +292,21 @@ mod win {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
-        TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId,
+        PropertyConditionFlags, PropertyConditionFlags_IgnoreCase,
+        PropertyConditionFlags_MatchSubstring, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+        UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId,
+        UIA_NamePropertyId,
     };
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_LocalAppData, FOLDERID_System, FOLDERID_Windows, KF_FLAG_DEFAULT,
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
+        ShellExecuteExW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
         IsIconic, IsWindowVisible, SW_SHOWNORMAL,
     };
-    use windows::core::{BOOL, HSTRING, PCWSTR, w};
+    use windows::core::{BOOL, GUID, HSTRING, PCWSTR, w};
 
     thread_local! {
         static UIA: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
@@ -547,6 +575,10 @@ mod win {
 
         fn element(&mut self, window: &Win, t: &Target) -> Option<ScreenRect> {
             let uia = automation()?;
+            let name = match &t.name {
+                Some(n) => Some(pattern(n)?),
+                None => None,
+            };
             unsafe {
                 let root = uia
                     .ElementFromHandle(HWND(window.hwnd as *mut core::ffi::c_void))
@@ -567,28 +599,49 @@ mod win {
                         .ok()?;
                     cond = uia.CreateAndCondition(&cond, &c).ok()?;
                 }
-                let name = match &t.name {
-                    Some(n) => Some(
-                        regex::RegexBuilder::new(n)
-                            .case_insensitive(true)
-                            .build()
-                            .ok()?,
-                    ),
-                    None => None,
-                };
+                // A plain name is matched inside UI Automation (Windows 10
+                // 1809 and later), not one element at a time.
+                let named = t
+                    .name
+                    .as_deref()
+                    .filter(|n| regex::escape(n) == *n)
+                    .and_then(|n| {
+                        let flags = PropertyConditionFlags(
+                            PropertyConditionFlags_IgnoreCase.0
+                                | PropertyConditionFlags_MatchSubstring.0,
+                        );
+                        let c = uia
+                            .CreatePropertyConditionEx(UIA_NamePropertyId, &VARIANT::from(n), flags)
+                            .ok()?;
+                        uia.CreateAndCondition(&cond, &c).ok()
+                    });
+                // Read what the check needs in the same cross-process call.
+                let cache = uia.CreateCacheRequest().ok()?;
+                for p in [
+                    UIA_IsOffscreenPropertyId,
+                    UIA_BoundingRectanglePropertyId,
+                    UIA_NamePropertyId,
+                ] {
+                    cache.AddProperty(p).ok()?;
+                }
                 let shown = |e: &IUIAutomationElement| -> Option<ScreenRect> {
-                    if e.CurrentIsOffscreen().is_ok_and(|o| o.as_bool()) {
+                    if e.CachedIsOffscreen().is_ok_and(|o| o.as_bool()) {
                         return None;
                     }
                     if let Some(re) = &name
-                        && !e.CurrentName().is_ok_and(|n| re.is_match(&n.to_string()))
+                        && !e.CachedName().is_ok_and(|n| re.is_match(&n.to_string()))
                     {
                         return None;
                     }
-                    let r = to_rect(e.CurrentBoundingRectangle().ok()?);
+                    let r = to_rect(e.CachedBoundingRectangle().ok()?);
                     (r.w > 0 && r.h > 0).then_some(r)
                 };
-                let all = root.FindAll(TreeScope_Subtree, &cond).ok()?;
+                let all = named
+                    .and_then(|c| root.FindAllBuildCache(TreeScope_Subtree, &c, &cache).ok())
+                    .or_else(|| {
+                        root.FindAllBuildCache(TreeScope_Subtree, &cond, &cache)
+                            .ok()
+                    })?;
                 for i in 0..all.Length().unwrap_or(0) {
                     if let Ok(e) = all.GetElement(i)
                         && let Some(r) = shown(&e)
@@ -610,30 +663,89 @@ mod win {
         )
     }
 
+    fn known_folder(id: &GUID) -> Option<PathBuf> {
+        unsafe {
+            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+            let path = p.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(p.0 as *const _));
+            path
+        }
+    }
+
+    /// `file` in the Windows folder it ships in.
+    fn program_path(file: &str) -> Option<PathBuf> {
+        let dir = match file {
+            "wt.exe" => known_folder(&FOLDERID_LocalAppData)?.join(r"Microsoft\WindowsApps"),
+            "explorer.exe" => known_folder(&FOLDERID_Windows)?,
+            _ => known_folder(&FOLDERID_System)?,
+        };
+        let path = dir.join(file);
+        // wt.exe is an app execution alias: only the link itself can be read.
+        std::fs::symlink_metadata(&path).is_ok().then_some(path)
+    }
+
+    fn shell_open(file: &Path, args: &str) -> bool {
+        let file = HSTRING::from(file);
+        let args = HSTRING::from(args);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            // The thread ends right after: finish any DDE hand-off first.
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { ShellExecuteExW(&mut info).is_ok() }
+    }
+
     pub fn launch(name: &str) -> Result<(), String> {
         let (_, file, args) = launcher(name).ok_or_else(|| format!("열 수 없는 대상: {name}"))?;
-        let mut tries = vec![(file, args)];
+        let mut tries = vec![];
+        if file.starts_with("ms-settings:") {
+            tries.push((PathBuf::from(file), args));
+        } else {
+            tries.extend(program_path(&file).map(|p| (p, args)));
+        }
         if name == "terminal" {
             // Windows 10 and locked-down PCs may lack Windows Terminal.
-            tries.push(("powershell.exe".into(), ""));
+            tries.extend(program_path(POWERSHELL).map(|p| (p, "")));
         }
-        for (file, args) in tries {
-            let ok = unsafe {
-                let r = ShellExecuteW(
-                    None,
-                    w!("open"),
-                    &HSTRING::from(file.as_str()),
-                    &HSTRING::from(args),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-                r.0 as isize > 32
-            };
-            if ok {
-                return Ok(());
+        // ShellExecute needs a single-threaded apartment; a blocking-pool
+        // thread may already be in the multithreaded one.
+        let opened = std::thread::spawn(move || unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let ok = tries.iter().any(|(file, args)| shell_open(file, args));
+            if com.is_ok() {
+                CoUninitialize();
             }
+            ok
+        })
+        .join()
+        .unwrap_or(false);
+        if opened {
+            Ok(())
+        } else {
+            Err(format!("{name}을(를) 열지 못했습니다"))
         }
-        Err(format!("{name}을(를) 열지 못했습니다"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn launchers_resolve_in_windows_folders() {
+            for (name, _, file, _) in LAUNCHERS {
+                if *name != "terminal" {
+                    let path = program_path(file).unwrap_or_else(|| panic!("{file}"));
+                    assert!(path.is_absolute());
+                }
+            }
+            assert!(program_path("notepad.exe").is_some());
+            assert!(program_path("no-such-program.exe").is_none());
+        }
     }
 }
 
@@ -772,5 +884,13 @@ mod tests {
         assert!(launcher("ms-settings:about").is_some());
         assert!(launcher("ms-settings:about&x").is_none());
         assert!(launcher("cmd.exe /c del").is_none());
+    }
+
+    #[test]
+    fn patterns_ignore_case_and_skip_bad_ones() {
+        assert!(pattern("^powershell$").unwrap().is_match("PowerShell"));
+        assert!(pattern("^powershell$").unwrap().is_match("powershell"));
+        assert!(pattern("(").is_none());
+        assert!(pattern("(").is_none());
     }
 }
