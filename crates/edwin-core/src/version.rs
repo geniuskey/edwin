@@ -52,6 +52,25 @@ impl Constraint {
             .min()
     }
 
+    /// `v` is above every alternative: an upper bound ("<9", "^8", "~3.11",
+    /// "=8.0.100") excludes it, so a newer release cannot satisfy it either.
+    pub fn excludes_newer(&self, v: &Version) -> bool {
+        use semver::Op::*;
+        let v = Version::new(v.major, v.minor, v.patch);
+        self.alternatives.iter().all(|req| {
+            req.comparators.iter().any(|c| {
+                let base = Version::new(c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0));
+                let upper = matches!(c.op, Less | LessEq)
+                    || (v > base && !matches!(c.op, Greater | GreaterEq));
+                upper
+                    && !VersionReq {
+                        comparators: vec![c.clone()],
+                    }
+                    .matches(&v)
+            })
+        })
+    }
+
     /// npm-style range: ">=18", "^20.11", "18.x", ">=18 <21", "16 || 18".
     pub fn npm(raw: &str) -> Option<Self> {
         let raw = raw.trim();
@@ -322,6 +341,20 @@ mod tests {
             Constraint::npm(">=20 || ^18.2").unwrap().min_version(),
             Some(Version::new(18, 2, 0))
         );
+    }
+
+    #[test]
+    fn newer_than_an_upper_bound() {
+        let above = |c: Option<Constraint>, have: &str| c.unwrap().excludes_newer(&v(have));
+        assert!(above(Constraint::npm("<9"), "9.0.100"));
+        assert!(above(Constraint::npm("^20"), "22.1.0"));
+        assert!(!above(Constraint::npm("^20"), "18.1.0"));
+        assert!(above(Constraint::pep440("~=3.10.2"), "3.11.0"));
+        assert!(above(Constraint::dotnet_sdk("8.0.100", None), "9.0.100"));
+        assert!(!above(Constraint::dotnet_sdk("8.0.300", None), "8.0.204"));
+        assert!(!above(Constraint::at_least("1.22"), "1.21.0"));
+        assert!(!above(Constraint::npm("^16 || ^20"), "18.0.0"));
+        assert!(above(Constraint::npm("^16 || ^20"), "21.0.0"));
     }
 
     #[test]

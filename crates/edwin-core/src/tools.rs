@@ -186,7 +186,7 @@ fn winget_upgrade(id: &str) -> String {
 }
 
 /// Newest Python minor in this list that satisfies the constraint.
-fn python_minor(c: Option<&Constraint>) -> String {
+fn python_minor(c: Option<&Constraint>) -> Option<String> {
     for minor in (8..=14).rev() {
         let v = Version::new(3, minor, 0);
         let latest_patch = Version::new(3, minor, 99);
@@ -195,26 +195,41 @@ fn python_minor(c: Option<&Constraint>) -> String {
             if c.is_none() && minor > 13 {
                 continue;
             }
-            return format!("3.{minor}");
+            return Some(format!("3.{minor}"));
         }
     }
-    "3.13".into()
+    None
 }
 
 /// LTS JDK major that satisfies the constraint.
-fn java_major(c: Option<&Constraint>) -> u64 {
-    for m in [21u64, 17, 25, 11] {
-        if c.is_none_or(|c| c.matches(&Version::new(m, 0, 0))) {
-            return m;
-        }
-    }
-    21
+fn java_major(c: Option<&Constraint>) -> Option<u64> {
+    [21u64, 17, 25, 11, 8]
+        .into_iter()
+        .find(|&m| c.is_none_or(|c| c.matches(&Version::new(m, 0, 0))))
 }
 
-fn dotnet_major(c: Option<&Constraint>) -> u64 {
-    c.and_then(|c| c.min_version())
-        .map(|v| v.major.max(6))
-        .unwrap_or(8)
+/// The SDK major to install: the constraint's lower bound, else the newest
+/// major an upper bound ("<9") allows.
+fn dotnet_major(c: Option<&Constraint>) -> Option<u64> {
+    let Some(c) = c else { return Some(8) };
+    match c.min_version() {
+        Some(v) => Some(v.major.max(6)),
+        None => (6..=10)
+            .rev()
+            .find(|&m| c.matches(&Version::new(m, 0, 100))),
+    }
+}
+
+fn no_package(tool: Tool, c: Option<&Constraint>) -> InstallPlan {
+    InstallPlan {
+        commands: vec![],
+        automatic: false,
+        note: Some(format!(
+            "요구 버전({})에 맞는 {} 설치 패키지가 없어 자동으로 설치하지 않습니다. 직접 설치하세요.",
+            c.map_or("", |c| c.raw.as_str()),
+            tool.name()
+        )),
+    }
 }
 
 /// The SDK feature band global.json asks for ("8.0.3xx"), if any.
@@ -351,10 +366,16 @@ fn windows_plan(
             automatic: true,
             note: Some("설치에 10~20분 걸리고 관리자 권한 확인 창이 뜰 수 있습니다.".into()),
         },
-        Tool::Python => auto(vec![winget(&format!("Python.Python.{}", python_minor(c)))]),
+        Tool::Python => match python_minor(c) {
+            Some(m) => auto(vec![winget(&format!("Python.Python.{m}"))]),
+            None => no_package(tool, c),
+        },
         Tool::Go => auto(vec![wg("GoLang.Go")]),
         Tool::DotNet => {
-            let id = format!("Microsoft.DotNet.SDK.{}", dotnet_major(c));
+            let Some(major) = dotnet_major(c) else {
+                return no_package(tool, c);
+            };
+            let id = format!("Microsoft.DotNet.SDK.{major}");
             // The same major may be installed in an older feature band.
             let command = if upgrade {
                 format!("{} || {}", winget(&id), winget_upgrade(&id))
@@ -367,10 +388,10 @@ fn windows_plan(
                 note: dotnet_band(c).map(dotnet_band_note),
             }
         }
-        Tool::Java => auto(vec![winget(&format!(
-            "EclipseAdoptium.Temurin.{}.JDK",
-            java_major(c)
-        ))]),
+        Tool::Java => match java_major(c) {
+            Some(m) => auto(vec![winget(&format!("EclipseAdoptium.Temurin.{m}.JDK"))]),
+            None => no_package(tool, c),
+        },
         Tool::CMake => auto(vec![wg("Kitware.CMake")]),
         Tool::Maven | Tool::Gradle => InstallPlan {
             commands: vec![],
@@ -427,10 +448,16 @@ fn mac_plan(tool: Tool, c: Option<&Constraint>, upgrade: bool, pin: Option<&str>
             automatic: false,
             note: Some("Xcode Command Line Tools를 설치하세요: xcode-select --install".into()),
         },
-        Tool::Python => brew(&format!("python@{}", python_minor(c))),
+        Tool::Python => match python_minor(c) {
+            Some(m) => brew(&format!("python@{m}")),
+            None => no_package(tool, c),
+        },
         Tool::Go => brew("go"),
         Tool::DotNet => brew("dotnet"),
-        Tool::Java => brew(&format!("openjdk@{}", java_major(c))),
+        Tool::Java => match java_major(c) {
+            Some(m) => brew(&format!("openjdk@{m}")),
+            None => no_package(tool, c),
+        },
         Tool::Maven => brew("maven"),
         Tool::Gradle => brew("gradle"),
         Tool::CMake => brew("cmake"),
@@ -478,13 +505,26 @@ mod tests {
     #[test]
     fn picks_installer_versions() {
         assert_eq!(
-            python_minor(Constraint::pep440(">=3.9,<3.12").as_ref()),
-            "3.11"
+            python_minor(Constraint::pep440(">=3.9,<3.12").as_ref()).as_deref(),
+            Some("3.11")
         );
-        assert_eq!(python_minor(None), "3.13");
-        assert_eq!(java_major(Constraint::at_least("17").as_ref()), 21);
-        assert_eq!(java_major(Constraint::pin("11", false).as_ref()), 11);
-        assert_eq!(dotnet_major(Constraint::at_least("9.0").as_ref()), 9);
+        assert_eq!(python_minor(None).as_deref(), Some("3.13"));
+        assert_eq!(python_minor(Constraint::pep440("<3.8").as_ref()), None);
+        assert_eq!(java_major(Constraint::at_least("17").as_ref()), Some(21));
+        assert_eq!(java_major(Constraint::pin("11", false).as_ref()), Some(11));
+        assert_eq!(java_major(Constraint::pin("9", false).as_ref()), None);
+        assert_eq!(dotnet_major(Constraint::at_least("9.0").as_ref()), Some(9));
+        assert_eq!(dotnet_major(Constraint::npm("<9").as_ref()), Some(8));
+        assert_eq!(dotnet_major(Constraint::npm("<6").as_ref()), None);
+        assert!(
+            !install_plan(
+                Tool::Python,
+                Constraint::pep440("<3.8").as_ref(),
+                false,
+                None
+            )
+            .automatic
+        );
         let band = Constraint::dotnet_sdk("8.0.300", None)
             .unwrap()
             .and(&Constraint::at_least("8.0").unwrap());
