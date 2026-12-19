@@ -5,6 +5,12 @@
   "windows": ["guide-bubble", "guide-ring"],
   "permissions": [
     "core:default",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "allow-desktop-guide-view",
+    "allow-desktop-guide-event",
+    "allow-desktop-guide-fit",
+    "allow-desktop-guide-move",
+    "allow-desktop-guide-copy",
+    "allow-desktop-guide-refocus"
   ]
 }

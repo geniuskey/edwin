@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-guide-fit"
+description = "Enables the desktop_guide_fit command without any pre-configured scope."
+commands.allow = ["desktop_guide_fit"]
+
+[[permission]]
+identifier = "deny-desktop-guide-fit"
+description = "Denies the desktop_guide_fit command without any pre-configured scope."
+commands.deny = ["desktop_guide_fit"]

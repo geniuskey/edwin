@@ -1089,12 +1089,20 @@ $("#clear-finished").addEventListener("click", async () => {
   await call("clear_finished");
 });
 
+// A second Enter while the first start is on its way starts nothing.
+let startingGuide = false;
 async function startGuide(id) {
-  const jobId = await call("start_guide", { id });
-  expand(jobId);
-  exitSkill();
-  input.value = "";
-  showJobs();
+  if (startingGuide) return;
+  startingGuide = true;
+  try {
+    const jobId = await call("start_guide", { id });
+    expand(jobId);
+    exitSkill();
+    input.value = "";
+    showJobs();
+  } finally {
+    startingGuide = false;
+  }
 }
 
 async function refreshSkills() {

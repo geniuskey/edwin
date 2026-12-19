@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-guide-copy"
+description = "Enables the desktop_guide_copy command without any pre-configured scope."
+commands.allow = ["desktop_guide_copy"]
+
+[[permission]]
+identifier = "deny-desktop-guide-copy"
+description = "Denies the desktop_guide_copy command without any pre-configured scope."
+commands.deny = ["desktop_guide_copy"]

@@ -2,13 +2,16 @@
 //! the app over Windows itself. Edwin points at the taskbar, Start, a
 //! terminal; the user does every action and Edwin notices when it is done.
 
-use crate::guide::Guide;
 use crate::guide::desktop::{self, Probe};
+use crate::guide::{Guide, GuideStep};
 use crate::jobs::{JobCtx, JobError, JobResultT};
 use crate::model::*;
+use std::sync::PoisonError;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, MutexGuard, mpsc};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 const TICK: Duration = Duration::from_millis(300);
 const CELEBRATE: Duration = Duration::from_millis(1300);
@@ -17,12 +20,54 @@ fn step_id(i: usize) -> String {
     format!("guide-{i}")
 }
 
+/// Desktop guides share one overlay, so one runs at a time.
+static TURN: Mutex<()> = Mutex::const_new(());
+/// The newest guide to ask for the turn: its job and cancel token.
+static LATEST: std::sync::Mutex<Option<(String, CancellationToken)>> = std::sync::Mutex::new(None);
+
+/// End the guide before this one and wait until it has taken its overlay down.
+async fn take_turn(id: &str, cancel: &CancellationToken) -> JobResultT<MutexGuard<'static, ()>> {
+    let before = LATEST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace((id.to_string(), cancel.clone()));
+    if let Some((_, c)) = before {
+        c.cancel();
+    }
+    tokio::select! {
+        turn = TURN.lock() => Ok(turn),
+        _ = cancel.cancelled() => Err(JobError::Cancelled),
+    }
+}
+
+/// Give up the slot; whether a newer guide had taken it.
+fn leave(id: &str) -> bool {
+    let mut latest = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+    if latest.as_ref().is_some_and(|(x, _)| x == id) {
+        *latest = None;
+        false
+    } else {
+        true
+    }
+}
+
 pub async fn run(jc: &JobCtx, guide: Guide) -> JobResultT<String> {
     if !cfg!(windows) {
         return Err(JobError::Failed(
             "이 가이드는 Windows에서만 쓸 수 있습니다".into(),
         ));
     }
+    let outcome = match take_turn(&jc.id, &jc.cancel).await {
+        Ok(_turn) => guided(jc, guide).await,
+        Err(e) => Err(e),
+    };
+    if leave(&jc.id) && matches!(outcome, Err(JobError::Cancelled)) {
+        jc.update(|j| j.summary = Some("다른 데스크톱 가이드를 시작해 끝냈습니다".into()));
+    }
+    outcome
+}
+
+async fn guided(jc: &JobCtx, guide: Guide) -> JobResultT<String> {
     jc.update(|j| {
         j.task = format!(
             "Windows 화면 위에서 ‘{}’ 가이드를 한 단계씩 안내합니다",
@@ -50,12 +95,48 @@ pub async fn run(jc: &JobCtx, guide: Guide) -> JobResultT<String> {
     outcome
 }
 
-async fn probe(jc: &JobCtx, guide: &Guide, idx: usize, check_skip: bool) -> JobResultT<Probe> {
-    let step = guide.steps[idx].clone();
-    let task = tokio::task::spawn_blocking(move || desktop::probe(&step, check_skip));
-    tokio::select! {
-        p = task => Ok(p.unwrap_or_default()),
-        _ = jc.cancel.cancelled() => Err(JobError::Cancelled),
+/// A desktop check running in the background for one visit to a step.
+struct Probing {
+    visit: u64,
+    started: Instant,
+    task: JoinHandle<Probe>,
+}
+
+/// The check of `step` on this `visit` and how long it took, started at most
+/// once at a time. None when a bubble button is pressed first, so the button
+/// is handled at once; the check keeps running for the next call.
+async fn probe(
+    cancel: &CancellationToken,
+    step: &GuideStep,
+    visit: u64,
+    check_skip: bool,
+    probing: &mut Option<Probing>,
+    events: &mut mpsc::UnboundedReceiver<String>,
+    pending: &mut Vec<String>,
+) -> JobResultT<Option<(Probe, Duration)>> {
+    loop {
+        let p = probing.get_or_insert_with(|| {
+            let step = step.clone();
+            Probing {
+                visit,
+                started: Instant::now(),
+                task: tokio::task::spawn_blocking(move || desktop::probe(&step, check_skip)),
+            }
+        });
+        let (of, started) = (p.visit, p.started);
+        let seen = tokio::select! {
+            r = &mut p.task => r.unwrap_or_default(),
+            ev = events.recv(), if !events.is_closed() => {
+                pending.extend(ev);
+                return Ok(None);
+            }
+            _ = cancel.cancelled() => return Err(JobError::Cancelled),
+        };
+        *probing = None;
+        // Otherwise it looked at a step the user has since left.
+        if of == visit {
+            return Ok(Some((seen, started.elapsed())));
+        }
     }
 }
 
@@ -68,6 +149,9 @@ async fn tour(
     let last = guide.steps.len() - 1;
     let mut idx = 0usize;
     let mut entered = true;
+    let mut visit = 0u64;
+    let mut looked = false;
+    let mut probing: Option<Probing> = None;
     let mut celebrate_until: Option<Instant> = None;
     let mut pending: Vec<String> = vec![];
     let mut shown: Option<DesktopGuideView> = None;
@@ -79,9 +163,12 @@ async fn tour(
 
     loop {
         jc.check_cancel()?;
-        let first_look = entered;
+        let mut wait = TICK;
         if entered {
             entered = false;
+            visit += 1;
+            looked = false;
+            seen = Probe::default();
             jc.step(&step_id(idx), |s| {
                 s.status = StepStatus::Running;
                 s.detail = Some("진행 중".into());
@@ -104,10 +191,30 @@ async fn tour(
                 continue;
             }
         } else {
-            seen = probe(jc, guide, idx, first_look).await?;
+            let fresh = probe(
+                &jc.cancel,
+                &guide.steps[idx],
+                visit,
+                !looked,
+                &mut probing,
+                events,
+                &mut pending,
+            )
+            .await?;
             let mut advance: Option<(StepStatus, &str)> = None;
-            if seen.skip && idx != last && armed {
-                advance = Some((StepStatus::Skipped, "이미 되어 있어 건너뜀"));
+            let mut done = None;
+            match fresh {
+                Some((p, took)) => {
+                    looked = true;
+                    // A slow desktop is checked less often.
+                    wait = wait.max(took);
+                    if p.skip && idx != last && armed {
+                        advance = Some((StepStatus::Skipped, "이미 되어 있어 건너뜀"));
+                    }
+                    done = Some(p.done);
+                    seen = p;
+                }
+                None => wait = Duration::ZERO,
             }
             for ev in std::mem::take(&mut pending) {
                 match ev.as_str() {
@@ -161,10 +268,10 @@ async fn tour(
                 continue;
             }
             if celebrate_until.is_none() {
-                if !seen.done {
+                if done == Some(false) {
                     armed = true;
                 }
-                if advance.is_none() && seen.done && armed {
+                if advance.is_none() && done == Some(true) && armed {
                     state[idx] = StepStatus::Done;
                     jc.end_step(&step_id(idx), StepStatus::Done, "완료");
                     celebrate_until = Some(Instant::now() + CELEBRATE);
@@ -209,11 +316,33 @@ async fn tour(
         }
 
         tokio::select! {
-            _ = tokio::time::sleep(TICK) => {}
+            _ = tokio::time::sleep(wait) => {}
             ev = events.recv(), if !events.is_closed() => pending.extend(ev),
             _ = jc.cancel.cancelled() => return Err(JobError::Cancelled),
         }
     }
 
     Ok(format!("‘{}’ 가이드를 끝까지 마쳤습니다", guide.title))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_desktop_guide_ends_the_one_before() {
+        let (a, b) = (CancellationToken::new(), CancellationToken::new());
+        let turn = take_turn("a", &a).await.unwrap();
+        let waiting = tokio::spawn({
+            let b = b.clone();
+            async move { take_turn("b", &b).await.is_ok() }
+        });
+        a.cancelled().await;
+        assert!(!waiting.is_finished());
+        drop(turn);
+        assert!(leave("a"));
+        assert!(waiting.await.unwrap());
+        assert!(!b.is_cancelled());
+        assert!(!leave("b"));
+    }
 }

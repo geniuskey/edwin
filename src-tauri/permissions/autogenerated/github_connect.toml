@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-github-connect"
+description = "Enables the github_connect command without any pre-configured scope."
+commands.allow = ["github_connect"]
+
+[[permission]]
+identifier = "deny-github-connect"
+description = "Denies the github_connect command without any pre-configured scope."
+commands.deny = ["github_connect"]
