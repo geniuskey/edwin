@@ -5,7 +5,7 @@ mod employee;
 use edwin_builder::{build, installer, verify, workspace as ws};
 use serde_json::Value;
 use std::{path::PathBuf, sync::Mutex};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -146,6 +146,10 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            employee::sweep(&app.path().local_data_dir()?);
+            Ok(())
+        })
         .manage(employee::Preview::default())
         .manage(Studio {
             root: Mutex::new(root),

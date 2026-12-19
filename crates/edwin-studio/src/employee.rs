@@ -4,7 +4,9 @@ use super::{Result, Studio, error, ws};
 use edwin_core::edition::Bundle;
 use serde_json::Value;
 use std::{
+    fs,
     io::{self, Write},
+    path::Path,
     process::{ChildStdin, Command, Stdio},
     sync::Mutex,
     thread::{self, JoinHandle},
@@ -96,7 +98,7 @@ pub fn start_employee(
 // WebView2 may still have files open briefly after the last window exits.
 fn cleanup(dir: tempfile::TempDir) -> Result<()> {
     for _ in 0..20 {
-        match std::fs::remove_dir_all(dir.path()) {
+        match fs::remove_dir_all(dir.path()) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(_) => thread::sleep(Duration::from_millis(150)),
@@ -105,6 +107,34 @@ fn cleanup(dir: tempfile::TempDir) -> Result<()> {
     let path = dir.path().display().to_string();
     dir.close()
         .map_err(|e| format!("체험 폴더를 정리하지 못했습니다. {path} ({e})"))
+}
+
+// A killed Builder leaves its profile behind. A folder still open in another
+// preview cannot be renamed, so only abandoned ones are removed. Renaming
+// happens before any new preview can start; deletion may take longer.
+pub fn sweep(root: &Path) -> JoinHandle<()> {
+    let mut stale = vec![];
+    for item in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(edwin_app::PREVIEW_PREFIX)
+            || !item.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        if name.ends_with(".stale") {
+            stale.push(item.path());
+        } else {
+            let to = root.join(format!("{name}.stale"));
+            if fs::rename(item.path(), &to).is_ok() {
+                stale.push(to);
+            }
+        }
+    }
+    thread::spawn(move || {
+        for dir in stale {
+            let _ = fs::remove_dir_all(dir);
+        }
+    })
 }
 
 #[tauri::command]
@@ -139,5 +169,33 @@ pub fn shutdown(app: &AppHandle) {
     if let Some(session) = session {
         drop(session.input);
         let _ = session.waiter.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn sweep_keeps_open_previews() {
+        let root = tempfile::tempdir().unwrap();
+        let prefix = edwin_app::PREVIEW_PREFIX;
+        for name in ["busy", "left", "half.stale"] {
+            std::fs::create_dir_all(root.path().join(format!("{prefix}{name}/EBWebView"))).unwrap();
+            std::fs::write(
+                root.path().join(format!("{prefix}{name}/EBWebView/lock")),
+                "",
+            )
+            .unwrap();
+        }
+        std::fs::create_dir(root.path().join("other")).unwrap();
+        let _open =
+            std::fs::File::open(root.path().join(format!("{prefix}busy/EBWebView/lock"))).unwrap();
+        super::sweep(root.path()).join().unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [format!("{prefix}busy"), "other".into()]);
     }
 }
