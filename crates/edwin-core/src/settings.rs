@@ -28,6 +28,9 @@ pub struct Settings {
     pub auto_update: bool,
     /// Browser for web tasks: "auto", "edge", "chrome" or a path to the executable.
     pub browser: String,
+    /// Let web tasks change things on sites, each action after approval. Off:
+    /// only links, searches and controls known to show more are used.
+    pub web_writes: bool,
     /// Shared skill folders (a team share, a synced repository), in order.
     pub skill_dirs: Vec<String>,
     /// Skills not to load, by name.
@@ -46,6 +49,7 @@ impl Default for Settings {
             hide_on_blur: true,
             auto_update: true,
             browser: "auto".into(),
+            web_writes: false,
             skill_dirs: vec![],
             disabled_skills: vec![],
         }

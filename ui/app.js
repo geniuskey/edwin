@@ -871,7 +871,7 @@ function itemDetail(it) {
       return `
         <h3>Edwin에게 맡기기</h3>
         <p class="d-desc d-quote">${esc(it.text)}</p>
-        <p class="hint">요청을 해석해 맞는 스킬이나 기본 기능을 골라 실행합니다. 조회는 바로 실행하고, 설치·제출처럼 결과가 남는 일은 실행 전에 확인을 받습니다.</p>
+        <p class="hint">요청을 해석해 맞는 스킬이나 기본 기능을 골라 실행합니다. 조회는 바로 실행하고, 설치는 실행 전에 확인을 받습니다. 웹에서 보내기·제출 같은 변경은 설정에서 허용했을 때만 합니다.</p>
         ${primaryButton("실행")}`;
     case "repo":
       return `
@@ -1158,6 +1158,7 @@ async function showSettings() {
   $("#llm-key-header").value = v.settings.llm.apiKeyHeader;
   $("#llm-headers").value = v.settings.llm.headers;
   $("#llm-vision").checked = v.settings.llm.vision;
+  $("#web-writes").checked = v.settings.webWrites;
   $("#llm-test-msg").textContent = "";
   const b = v.settings.browser || "auto";
   const preset = ["auto", "edge", "chrome"].includes(b);
@@ -1281,6 +1282,7 @@ $("#settings-save").addEventListener("click", async () => {
     githubApi: $("#gh-api").value.trim() || "https://api.github.com",
     useLlm: $("#use-llm").checked,
     llm: formLlm(),
+    webWrites: $("#web-writes").checked,
     browser: $("#browser-choice").value === "custom" ? $("#browser-path").value.trim() || "auto" : $("#browser-choice").value,
   };
   try {

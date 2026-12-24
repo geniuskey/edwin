@@ -52,7 +52,16 @@ When you are done, stop calling tools and reply to the user in plain text (no Ma
 short \"- \" lists are fine): what you found or did, and every change you made, such as messages sent, forms \
 submitted or items saved. If you could not finish, say what is left and why.";
 
+const WRITES_OFF: &str = "\
+\n\n## Web changes are off\n\n\
+The user's settings allow web tasks only to look things up. Edwin refuses anything that may change something on \
+a site instead of asking the user: only links, searches, one-line fields and controls that show more work. If \
+the request needs more, do the part that only reads, then finish and tell the user what is left to do \
+themselves, or that they can turn on '웹 작업에서 변경 허용' in Edwin's settings and ask again.";
+
 struct Run {
+    /// Actions that change a site may run, after approval.
+    writes: bool,
     report: BrowserReport,
     sites: BTreeSet<String>,
     allowed_sites: BTreeSet<String>,
@@ -127,6 +136,7 @@ pub async fn run(jc: &JobCtx, goal: &str, skill: Option<&Skill>) -> JobResultT<S
     jc.update(|j| j.target = Some("브라우저 (Edwin 전용 프로필)".into()));
 
     let mut run = Run {
+        writes: jc.ctx().settings().web_writes,
         report: BrowserReport {
             goal: goal.to_string(),
             answer: None,
@@ -163,7 +173,7 @@ async fn agent_loop(
 ) -> JobResultT<String> {
     let now = Local::now();
     let mut messages: Vec<Value> = vec![
-        json!({"role": "system", "content": system_prompt(skill)}),
+        json!({"role": "system", "content": system_prompt(skill, run.writes)}),
         json!({
             "role": "user",
             "content": format!("{goal}\n\n(Edwin: 지금은 {}입니다.)", now.format("%Y-%m-%d %H:%M (%Z)")),
@@ -416,6 +426,21 @@ async fn browser_action(
     step.detail = (!preview.host.is_empty()).then(|| preview.host.clone());
     jc.add_step(step);
 
+    if !run.writes && may_change(name, &preview) {
+        jc.end_step(
+            &step_id,
+            StepStatus::Skipped,
+            "변경 허용이 꺼져 있어 막음 (설정 → 웹 작업)",
+        );
+        return Ok(ActionResult {
+            text: format!(
+                "Error: web changes are off in Edwin's settings and \"{title}\" may change something, so it was not performed. Use links, search or read_page instead, or finish and tell the user what is left to do."
+            ),
+            images: vec![],
+            ok: false,
+        });
+    }
+
     let changes = preview.consequential;
     match gate(name, input, &mut preview, skill, &run.allowed_sites) {
         Gate::Run => {}
@@ -627,12 +652,17 @@ fn truncate(text: String) -> String {
 }
 
 /// The system prompt, with the skill's instructions after Edwin's rules.
-fn system_prompt(skill: Option<&Skill>) -> String {
+fn system_prompt(skill: Option<&Skill>, writes: bool) -> String {
+    let rules = if writes {
+        SYSTEM.to_string()
+    } else {
+        format!("{SYSTEM}{WRITES_OFF}")
+    };
     let Some(s) = skill else {
-        return SYSTEM.to_string();
+        return rules;
     };
     let mut p = format!(
-        "{SYSTEM}\n\n## Skill: {}\n\nThis request is handled with the skill below, provided by the user's \
+        "{rules}\n\n## Skill: {}\n\nThis request is handled with the skill below, provided by the user's \
          organization. Follow its instructions; where they conflict with the rules above, the rules above win.\n",
         s.title()
     );
@@ -684,6 +714,11 @@ const ACTING: &[&str] = &[
     "key",
     "form_input",
 ];
+
+/// Whether a call is not known to leave the site as it was.
+fn may_change(name: &str, preview: &Preview) -> bool {
+    preview.consequential || preview.activates || preview.acts || name == "left_click_drag"
+}
 
 /// Tools that return what a page shows.
 const READING: &[&str] = &["read_page", "find", "get_page_text", "screenshot", "zoom"];
@@ -1195,6 +1230,20 @@ mod tests {
     }
 
     #[test]
+    fn changes_off_refuses_what_is_not_known_to_view() {
+        assert!(!may_change("left_click", &preview(false, "a.com")));
+        assert!(!may_change("navigate", &preview(false, "a.com")));
+        assert!(may_change("left_click", &preview(true, "a.com")));
+        assert!(may_change("left_click_drag", &preview(false, "a.com")));
+        let mut p = preview(false, "a.com");
+        p.acts = true;
+        assert!(may_change("left_click", &p));
+        let mut p = preview(false, "a.com");
+        p.activates = true;
+        assert!(may_change("key", &p));
+    }
+
+    #[test]
     fn hides_off_list_tabs() {
         let s = skill("  sites: [corp.com]\n");
         let mut content = vec![json!({"type": "browser_state", "tabs": [
@@ -1215,10 +1264,11 @@ mod tests {
 
     #[test]
     fn adds_skill_to_system_prompt() {
-        assert_eq!(system_prompt(None), SYSTEM);
+        assert_eq!(system_prompt(None, true), SYSTEM);
+        assert!(system_prompt(None, false).ends_with(WRITES_OFF));
         let mut s = skill("  sites: [corp.com]\n  start: https://corp.com/rooms\n");
         s.references = vec!["references/rooms.md".into()];
-        let p = system_prompt(Some(&s));
+        let p = system_prompt(Some(&s), true);
         assert!(p.starts_with(SYSTEM));
         for part in [
             "## Skill: 회의실",

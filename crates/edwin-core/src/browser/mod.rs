@@ -416,6 +416,9 @@ pub struct Preview {
     /// Presses Enter or Space outside a search field, or drags: read-only
     /// skills refuse it even when it looks harmless.
     pub activates: bool,
+    /// Not known to only show things: refused while web changes are off,
+    /// where missing a button the risky words do not list would let it through.
+    pub acts: bool,
     /// Korean description: "버튼 ‘보내기’ 클릭".
     pub what: String,
     pub url: String,
@@ -1263,6 +1266,8 @@ impl Browser {
                         let hit = self.hit_target(tab_id, &input["target"]).await;
                         p.consequential = click_is_consequential(&d)
                             || hit.as_ref().is_some_and(click_is_consequential);
+                        p.acts = !click_only_views(&d)
+                            || hit.as_ref().is_some_and(|h| !click_only_views(h));
                         p.link_host = [Some(&d), hit.as_ref()]
                             .into_iter()
                             .flatten()
@@ -1281,6 +1286,7 @@ impl Browser {
             "form_input" => {
                 let d = self.describe_target(tab_id, &input["target"]).await;
                 (p.consequential, p.activates) = form_input_risk(d.as_ref());
+                p.acts = !d.as_ref().is_some_and(plain_field);
                 p.always_ask = d.as_ref().is_none_or(|d| d["opaque"] == json!(true));
                 if let Some(d) = d {
                     p.what = format!(
@@ -1290,6 +1296,11 @@ impl Browser {
                     );
                     p.target = Some(fingerprint(&d));
                 }
+            }
+            // Documents and message boxes save what is typed as it is typed.
+            "type" => {
+                let d = self.js(tab_id, "__edwin.describeFocused()").await;
+                p.acts = !d.is_ok_and(|d| plain_field(&d));
             }
             "left_click_drag" => {
                 let from = self.describe_target(tab_id, &input["from"]).await;
@@ -1324,6 +1335,7 @@ impl Browser {
                     };
                     let repeat = input.get("repeat").and_then(Value::as_u64).unwrap_or(1);
                     (p.consequential, p.activates) = key_risk(&seq, repeat, &d);
+                    p.acts = !d.is_null() && d["editable"] == json!(true) && !plain_field(&d);
                     if seq.iter().any(keys::activates) {
                         p.link_host = link_host(&p.url, &d, keys::presses_enter(&seq));
                     }
@@ -2105,6 +2117,38 @@ fn click_is_consequential(d: &Value) -> bool {
     name.trim().is_empty() && role == "button"
 }
 
+/// Whole labels of controls that show, find or move between things.
+static VIEWING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^\W*(검색|조회|찾기|더\s*(보기|읽기)|(자세히|상세|전체)\s*보기|자세히|상세|보기|다음|이전|처음|마지막|목록|펼치기|접기|열기|닫기|메뉴|필터|정렬|새로\s*고침|\d+(\s*페이지)?|(다음|이전)\s*페이지|search|find|(show|load|see|view|read)\s+(more|all|less|details)|more|details|(next|prev|previous|first|last)(\s+page)?|(open\s+|close\s+)?menu|expand(\s+all)?|collapse(\s+all)?|close|filters?|sort|refresh)\W*$",
+    )
+    .unwrap()
+});
+
+/// Whether a click on `d` is known to only show something. Anything else
+/// may act, whatever its label: "결재" and "Archive" are on no list.
+fn click_only_views(d: &Value) -> bool {
+    if click_is_consequential(d) {
+        return false;
+    }
+    if real_href(d).is_some()
+        || d["isSubmit"] == json!(true)
+        || d["editable"] == json!(true)
+        || d["expands"] == json!(true)
+        || d["role"] == "tab"
+    {
+        return true;
+    }
+    let shown = d["shown"].as_str().unwrap_or_default().trim();
+    VIEWING.is_match(d["name"].as_str().unwrap_or_default())
+        && (shown.is_empty() || VIEWING.is_match(shown))
+}
+
+/// A one-line text field, whose text goes nowhere until it is submitted.
+fn plain_field(d: &Value) -> bool {
+    d["editable"] == json!(true) && d["multiline"] != json!(true) && d["opaque"] != json!(true)
+}
+
 /// Host a click on `d` (or Enter, for a text field) sends the browser to: a
 /// link's address, resolved against the page URL, or the action of the form
 /// a submit button or Enter sends.
@@ -2515,6 +2559,71 @@ mod tests {
             let l = json!({"role": "link", "name": name, "href": "/item/1"});
             assert!(click_is_consequential(&l), "{name}");
         }
+    }
+
+    #[test]
+    fn only_known_views_pass_with_changes_off() {
+        let b = |name: &str| json!({"role": "button", "name": name, "shown": name});
+        for name in [
+            "결재",
+            "상신",
+            "발송",
+            "회신",
+            "반려",
+            "수락",
+            "완료",
+            "로그아웃",
+            "Archive",
+            "Reject",
+            "Log out",
+            "送信",
+            "削除",
+            "Enviar",
+            "",
+            "보내기",
+            "다음 결재자",
+            "Close issue",
+        ] {
+            assert!(!click_only_views(&b(name)), "{name}");
+        }
+        for name in [
+            "검색",
+            "조회",
+            "더 보기",
+            "다음",
+            "2",
+            "‹ 이전 페이지",
+            "Load more",
+            "Next page",
+            "메뉴",
+        ] {
+            assert!(click_only_views(&b(name)), "{name}");
+        }
+        // The label says one thing, the button another.
+        let lies = json!({"role": "button", "name": "다음", "shown": "결제하기"});
+        assert!(!click_only_views(&lies));
+        let icon = json!({"role": "generic", "name": "", "tag": "DIV", "clickable": true});
+        assert!(!click_only_views(&icon));
+        assert!(click_only_views(
+            &json!({"role": "link", "name": "공지사항", "href": "/notice/3"})
+        ));
+        assert!(!click_only_views(
+            &json!({"role": "link", "name": "상신", "href": "javascript:send()"})
+        ));
+        assert!(!click_only_views(
+            &json!({"role": "link", "name": "나가기", "href": "/logout"})
+        ));
+        let submit = |method: &str| json!({"role": "button", "name": "가기", "isSubmit": true, "formMethod": method});
+        assert!(click_only_views(&submit("get")));
+        assert!(!click_only_views(&submit("post")));
+        assert!(click_only_views(&json!({"role": "tab", "name": "이력"})));
+        assert!(click_only_views(
+            &json!({"role": "button", "name": "부서", "expands": true})
+        ));
+
+        assert!(plain_field(&json!({"editable": true, "multiline": false})));
+        assert!(!plain_field(&json!({"editable": true, "multiline": true})));
+        assert!(!plain_field(&Value::Null));
     }
 
     #[test]

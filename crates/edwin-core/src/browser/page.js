@@ -297,6 +297,9 @@
       dataMethod: (target.getAttribute("data-method") || target.getAttribute("data-turbo-method") || "").toLowerCase(),
       opaque: opaque(el),
       editable,
+      // What a label may hide: the words on the control, and that it only unfolds.
+      shown: clean(target.innerText || "", 80),
+      expands: target.hasAttribute("aria-expanded") || target.tagName === "SUMMARY",
       multiline: el.tagName === "TEXTAREA" || (el.isContentEditable && rl !== "searchbox"),
       password: secret(el),
       inForm: !!form,

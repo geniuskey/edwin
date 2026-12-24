@@ -67,6 +67,7 @@ async fn main() {
         settings.llm.api_key_header = v;
     }
     settings.llm.vision = std::env::var("EDWIN_LLM_VISION").map_or(true, |v| v != "0");
+    settings.web_writes = std::env::var("EDWIN_WEB_WRITES").is_ok_and(|v| v == "1");
     if let Ok(b) = std::env::var("EDWIN_BROWSER") {
         settings.browser = b;
     }
