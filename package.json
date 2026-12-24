@@ -1,7 +1,7 @@
 {
   "name": "edwin",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Edwin — 단축키로 불러 자연어로 맡기는 Windows 작업 도우미",
   "scripts": {
     "tauri": "tauri",
